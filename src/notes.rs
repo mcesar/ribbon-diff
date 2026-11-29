@@ -78,6 +78,20 @@ pub fn notes_file(root: &Path) -> PathBuf {
     root.join(".ribbon").join("notes.json")
 }
 
+/// Touched by `ribbon wait` while it waits, next to the notes file.
+pub fn waiting_file(notes_file: &Path) -> PathBuf {
+    notes_file.with_file_name("waiting")
+}
+
+/// True when a `ribbon wait` touched its file in the last few seconds.
+pub fn claude_waiting(notes_file: &Path) -> bool {
+    std::fs::metadata(waiting_file(notes_file))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < std::time::Duration::from_secs(3))
+}
+
 fn text(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned)
 }

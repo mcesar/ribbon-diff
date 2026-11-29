@@ -221,7 +221,8 @@ fn untracked_names(args: &[String]) -> anyhow::Result<Vec<String>> {
     let mut command = vec!["-c", "core.quotepath=false", "ls-files", "-z", "--others", "--exclude-standard", "--full-name", "--"];
     command.extend(pathspecs.iter().map(String::as_str));
     let listed = git(&command)?;
-    Ok(String::from_utf8_lossy(&listed).split('\0').filter(|name| !name.is_empty()).map(str::to_owned).collect())
+    // Ribbon's own folder (notes, and the file `ribbon wait` touches) is never a change to read.
+    Ok(String::from_utf8_lossy(&listed).split('\0').filter(|name| !name.is_empty() && !name.starts_with(".ribbon/")).map(str::to_owned).collect())
 }
 
 #[cfg(test)]

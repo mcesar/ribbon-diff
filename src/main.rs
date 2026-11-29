@@ -26,6 +26,7 @@ mod notes;
 mod patch;
 mod search;
 mod select;
+mod status;
 mod termcolors;
 mod textarea;
 mod tour;
@@ -733,6 +734,29 @@ fn pick_pull_request(why: Option<anyhow::Error>) -> anyhow::Result<Option<github
 /// The commit the old side comes from, for `git blame`: the first commit of the arguments,
 /// the start of a range, or the merge base for `A...B`; HEAD for changes not committed.
 /// None when the diff does not come from git.
+/// What the diff compares, for the status line: "unstaged changes", "main → working tree",
+/// "main...HEAD", or the two paths.
+fn compared_label(options: &Options) -> Option<String> {
+    match source(options) {
+        Source::Patch => Some("a patch".to_owned()),
+        Source::External => None,
+        Source::Paths => Some(format!("{} → {}", options.positional[0], options.positional[1])),
+        Source::Git => {
+            let before_paths = options.positional.iter().take_while(|a| *a != "--");
+            let staged = before_paths.clone().any(|a| a == "--cached" || a == "--staged");
+            let revisions: Vec<&String> = before_paths.filter(|a| !a.starts_with('-') && !Path::new(a.as_str()).exists()).collect();
+            Some(match (revisions.as_slice(), staged) {
+                ([], false) => "unstaged changes".to_owned(),
+                ([], true) => "staged changes".to_owned(),
+                ([range], _) if range.contains("..") => (*range).clone(),
+                ([base], true) => format!("{base} → staged"),
+                ([base], false) => format!("{base} → working tree"),
+                ([base, head, ..], _) => format!("{base} → {head}"),
+            })
+        }
+    }
+}
+
 fn old_revision(options: &Options) -> Option<String> {
     if !matches!(source(options), Source::Git) {
         return None;
@@ -801,7 +825,11 @@ fn wait(args: &[String]) -> anyhow::Result<ExitCode> {
     }
     let file = notes::notes_file(&git::top_level().unwrap_or_else(|_| PathBuf::from(".")));
     let started = std::time::Instant::now();
+    // A viewer shows "Claude listening" while this file was touched in the last seconds.
+    let heartbeat = notes::waiting_file(&file);
+    let _cleanup = RemoveOnDrop(heartbeat.clone());
     loop {
+        let _ = std::fs::create_dir_all(heartbeat.parent().unwrap_or(Path::new("."))).and_then(|()| std::fs::write(&heartbeat, std::process::id().to_string()));
         let open: Vec<notes::Note> = notes::load(&file, true).unwrap_or_default().into_iter().filter(|n| n.is_open() && (any_note || n.is_question())).collect();
         if !open.is_empty() {
             for note in &open {
@@ -819,6 +847,14 @@ fn wait(args: &[String]) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(3));
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -909,6 +945,8 @@ fn run() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let mut notice = None;
+    // What the two sides are, for the status line; None: work it out from the arguments.
+    let mut compared: Option<String> = None;
     if options.positional.first().is_some_and(|c| c == "skill") {
         print!("{SKILL}");
         return Ok(ExitCode::SUCCESS);
@@ -936,8 +974,13 @@ fn run() -> anyhow::Result<ExitCode> {
         args.extend(rest.iter().cloned());
         options.positional = args;
         notice = Some(format!("PR #{} {}", pr.number, pr.title));
+        compared = Some(format!("into {}", pr.base_ref));
         options.pull_request = Some(pr);
     } else if let Some((args, about)) = subcommand(&options.positional) {
+        compared = Some(match (options.positional[0].as_str(), &about) {
+            ("show", Some(about)) => format!("commit {}", about.split_whitespace().next().unwrap_or("")),
+            _ => args.get(1).cloned().unwrap_or_default(),
+        });
         options.positional = args;
         notice = about;
     } else if let Some(text) = read_patch(&options.positional)? {
@@ -1051,6 +1094,7 @@ fn run() -> anyhow::Result<ExitCode> {
         pull_request: options.pull_request.clone(),
         moved: options.moved,
         old_revision: old_revision(&options),
+        compared: compared.or_else(|| compared_label(&options)),
         recent_days: options.recent_days,
         coverage: coverage::find(options.coverage.as_deref(), &top),
         top: top.clone(),

@@ -133,6 +133,8 @@ pub struct Settings {
     /// `ribbon pr`: the pull request, and its checks in one line whenever they are read.
     pub pull_request: Option<crate::github::PullRequest>,
     pub checks: Option<mpsc::Receiver<String>>,
+    /// What the two sides are, such as "main → working tree", for the status line.
+    pub compared: Option<String>,
 }
 
 /// Color files in stream order on a background thread; each result redraws. Dropping the
@@ -200,6 +202,8 @@ struct FileState {
     old_blame: Option<crate::history::Blame>,
     /// Added (or changed) lines that no test ran, from the coverage file.
     new_uncovered: Vec<bool>,
+    /// Changed lines the coverage file knows (it has no entry for blank lines and comments).
+    coverable: usize,
     /// Blocks that remove recent code someone else wrote.
     block_recent: Vec<bool>,
     old_tokens: Vec<Tokens>,
@@ -238,6 +242,7 @@ impl FileState {
             block_reviewed: vec![false; diff.model.blocks.len()],
             old_blame: None,
             new_uncovered: vec![false; diff.model.new.len()],
+            coverable: 0,
             block_recent: vec![false; diff.model.blocks.len()],
             old_reviewed: vec![false; diff.model.old.len()],
             new_reviewed: vec![false; diff.model.new.len()],
@@ -1114,32 +1119,7 @@ fn clear(buf: &mut Buffer, area: Rect, style: Style) {
 fn draw_status(buf: &mut Buffer, area: Rect, app: &App, file: usize) {
     let style = app.theme.panel().fg(app.theme.muted());
     clear(buf, area, style);
-    // Say which side is alone on screen, and how to get both back.
-    let side = match app.panes {
-        _ if app.unified => " UNIFIED (s split)  ·",
-        Panes::Both => "",
-        Panes::Old => " OLD SIDE ONLY (< both)  ·",
-        Panes::New => " NEW SIDE ONLY (> both)  ·",
-    };
-    let file_part = if app.files.len() > 1 {
-        format!("{side} file {}/{}  ·", file + 1, app.files.len())
-    } else {
-        side.to_owned()
-    };
-    let open = app.notes.iter().filter(|n| n.is_open()).count();
-    let file_part = match (open, app.label_start) {
-        (_, 0) => file_part,
-        (0, all) => format!("{file_part} {all} notes  ·"),
-        (open, _) => format!("{file_part} {open} open notes  ·"),
-    };
-    let file_part = match (&app.pull_request, &app.checks) {
-        (Some(pr), Some(checks)) => format!(" PR #{}  {checks}  ·{file_part}", pr.number),
-        (Some(pr), None) => format!(" PR #{}  ·{file_part}", pr.number),
-        _ => file_part,
-    };
-    let undecided = app.notes.iter().filter(|n| n.is_undecided()).count();
-    let file_part = if undecided > 0 { format!("{file_part} {undecided} findings to decide (F)  ·") } else { file_part };
-    let on_finding = app.picked_note.filter(|&n| app.notes[n].is_undecided() && app.note_on_screen(n)).is_some();
+    // Modes that take the line: what was typed, and the keys that work in them.
     let message = match (&app.notice, &app.search) {
         _ if app.review.is_some() => app.review.as_ref().zip(app.pull_request.as_ref()).map(|(review, pr)| {
             let notes = match review.notes.len() {
@@ -1153,7 +1133,10 @@ fn draw_status(buf: &mut Buffer, area: Rect, app: &App, file: usize) {
             }
         }),
         _ if app.visual && app.notice.is_none() => {
-            Some(" VISUAL  j/k extend  o other end  J/K move  y copy  a note  Y change  e edit  Esc cancel".to_owned())
+            let lines = app.selected_lines();
+            let noun = if lines == 1 { "line" } else { "lines" };
+            let tour = if app.tour_stop.is_some() { "t/T tour  " } else { "" };
+            Some(format!(" VISUAL {lines} {noun}   {tour}j/k extend  o other end  J/K move  y copy  a note  ? ask  R reviewed  Y change  e edit  Esc cancel"))
         }
         _ if app.copy_menu => Some(" copy:  p path  a absolute path  f file name  l path:line  c change   Esc cancel".to_owned()),
         _ if app.note_draft.is_some() => Some(" typing a note".to_owned()),
@@ -1165,45 +1148,55 @@ fn draw_status(buf: &mut Buffer, area: Rect, app: &App, file: usize) {
             Some(format!(" /{}█   {} matches   Enter done  Esc cancel", found.query, found.matches.len()))
         }
         (None, Some(found)) => Some(format!(
-            " match {}/{}   /{}   n/N next/previous  Esc clear search  q quit",
+            " match {}/{}   /{}   n/N next/previous  Esc clear search  K keys",
             found.current + 1,
             found.matches.len(),
             found.query
         )),
-        (None, None) if on_finding => Some(format!("{file_part} finding:  F fix (Claude does it)  D dismiss  }}/{{ other notes")),
         (None, None) => None,
     };
     if let Some(message) = message {
         buf.set_line(area.x, area.y, &Line::styled(message, style), area.width);
         return;
     }
-    let context = if app.whole_file { "c: context" } else { "c: whole file" };
-    let text = format!(
-        "{file_part} change {}/{}{}{}   n/N change  ]/[ file  f files  {context}  a note  }}/{{ notes  z/Z fold  w wrap  s layout  v select  e edit  y/Y copy  / search  q quit  </> side  j/k/space scroll",
-        app.current_change(),
-        app.stream.blocks.len(),
-        match app.moves.len() {
-            0 => String::new(),
-            1 => "  ·  1 move (m)".to_owned(),
-            n => format!("  ·  {n} moves (m)"),
-        } + &match app.files.iter().map(|f| f.block_reviewed.iter().filter(|&&r| r).count()).sum::<usize>() {
-            0 => String::new(),
-            done => format!("  ·  {done}/{} reviewed (R)", app.stream.blocks.len()),
-        } + &match app.files.iter().map(|f| f.new_uncovered.iter().filter(|&&u| u).count()).sum::<usize>() {
-            0 => String::new(),
-            n => format!("  ·  {n} lines not covered (U){}", if app.coverage_stale { ", coverage older than the changes" } else { "" }),
-        } + &match (&app.tour, app.tour_stop) {
-            (Some(tour), Some(stop)) => format!("  ·  tour {}/{} (t)", stop + 1, tour.stops.len()),
-            (Some(tour), None) if !tour.stops.is_empty() => format!("  ·  tour of {} stops (t)", tour.stops.len()),
-            _ => String::new(),
-        } + &match app.repeats.len() {
-            0 => String::new(),
-            1 => "  ·  1 repeated edit (r)".to_owned(),
-            n => format!("  ·  {n} repeated edits (r)"),
-        },
-        if app.hscroll > 0 { format!("  ·  col {}", app.hscroll + 1) } else { String::new() },
-    );
-    buf.set_line(area.x, area.y, &Line::styled(text, style), area.width);
+    let line = crate::status::fit(app.status_pieces(file, style), area.width as usize, style);
+    buf.set_line(area.x, area.y, &line, area.width);
+}
+
+/// The key list: every key by group, filtered by what was typed.
+fn draw_help(buf: &mut Buffer, area: Rect, app: &App, first: usize) {
+    let rows = crate::status::help_rows(&app.help_filter);
+    let width = area.width.saturating_sub(8).min(110).max(20);
+    let height = (rows.len() as u16 + 2).min(area.height.saturating_sub(4)).max(3);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let frame = match app.theme.rgb {
+        Some(_) => app.theme.panel(),
+        None => Style::default().bg(Color::Black).fg(Color::Reset),
+    };
+    clear(buf, Rect::new(x, y, width, height), frame);
+    let title = if app.help_filter.is_empty() {
+        " keys  (type to filter, ↑/↓ scroll, Esc close)".to_owned()
+    } else {
+        format!(" keys  filter: {}█   (Esc clears)", app.help_filter)
+    };
+    buf.set_line(x, y, &Line::styled(title, frame.add_modifier(Modifier::BOLD)), width);
+    if rows.is_empty() {
+        buf.set_line(x, y + 1, &Line::styled("  no key matches", frame.fg(app.theme.muted())), width);
+        return;
+    }
+    let shown = (height - 2) as usize;
+    let key_width = rows.iter().filter_map(|r| r.0).map(|k| k.width()).max().unwrap_or(0).min(width as usize / 2);
+    for (row, (key, text)) in rows.iter().skip(first.min(rows.len().saturating_sub(shown))).take(shown).enumerate() {
+        let line = match key {
+            None => Line::styled(format!(" {text}"), frame.fg(app.theme.change_color(false)).add_modifier(Modifier::BOLD)),
+            Some(key) => Line::from(vec![
+                Span::styled(format!("   {key:<key_width$}  "), frame.add_modifier(Modifier::BOLD)),
+                Span::styled(text.to_string(), frame),
+            ]),
+        };
+        buf.set_line(x, y + 1 + row as u16, &line, width);
+    }
 }
 
 /// A centered list of files; the selected one is highlighted.
@@ -1454,6 +1447,17 @@ struct App {
     checks: Option<String>,
     /// A review being made with `P`.
     review: Option<ReviewDraft>,
+    compared: Option<String>,
+    /// With --watch: when the changes were last read.
+    watching: bool,
+    updated: std::time::Instant,
+    /// A `ribbon wait` is running: Claude answers questions as they come.
+    claude_waiting: bool,
+    /// The key list (`K`, `F1`): its first row on screen, and what was typed to filter it.
+    help: Option<usize>,
+    help_filter: String,
+    /// Rows the key list can show, from the last frame.
+    help_height: usize,
 }
 
 /// `P`: the notes to post, then the verdict picked, then the summary typed.
@@ -1581,6 +1585,7 @@ impl App {
             self.notice = Some("no changes now".into());
             return false;
         }
+        self.updated = std::time::Instant::now();
         // Where the view is: a file, a new-side line near the top (its index and text), and its
         // screen row.
         let (_, right_top) = self.stream.scroll.tops(self.position);
@@ -2159,11 +2164,14 @@ impl App {
         self.coverage_stale = false;
         for state in &mut self.files {
             state.new_uncovered.iter_mut().for_each(|u| *u = false);
+            state.coverable = 0;
             let Some(lines) = coverage.for_path(&state.diff.new_name, &self.top) else { continue };
             for (index, kind) in state.new_kinds.iter().enumerate() {
                 // Lines with no entry are not code (blank, comments, declarations).
-                if kind.is_some() && lines.get(&(index + 1)) == Some(&0) {
-                    state.new_uncovered[index] = true;
+                let hits = lines.get(&(index + 1));
+                if kind.is_some() && hits.is_some() {
+                    state.coverable += 1;
+                    state.new_uncovered[index] = hits == Some(&0);
                 }
             }
             let changed = state.diff.path.as_deref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
@@ -3338,6 +3346,12 @@ impl App {
 
     /// Apply one input event. Returns how to quit, if the event quits.
     fn apply(&mut self, event: &Event, page: usize, max: usize) -> Option<Outcome> {
+        if let (Some(first), Event::Key(key)) = (self.help, event) {
+            if key.kind != KeyEventKind::Release {
+                self.apply_help_key(key, first);
+            }
+            return None;
+        }
         if let Some(selected) = self.picker {
             if let Event::Key(key) = event {
                 self.apply_picker(key, selected);
@@ -3509,6 +3523,11 @@ impl App {
                     }
                     KeyCode::Char(':') => {
                         self.goto = Some(String::new());
+                        self.position
+                    }
+                    KeyCode::Char('K') | KeyCode::F(1) => {
+                        self.help = Some(0);
+                        self.help_filter.clear();
                         self.position
                     }
                     KeyCode::Char('}') => {
@@ -3956,6 +3975,213 @@ impl App {
     }
 
     /// The file list: typing filters it; arrows (or Ctrl-N/P, Ctrl-J/K) move.
+    /// Lines of code in the selection (not note rows or headers).
+    fn selected_lines(&self) -> usize {
+        let Some(selection) = self.selection else { return 0 };
+        let (start, end) = selection.bounds();
+        (start.0..=end.0).filter(|&row| self.line_of(selection.old_side, row).is_some()).count()
+    }
+
+    /// The status line: where you are, data about the review, and the keys for this spot.
+    fn status_pieces(&self, file: usize, style: Style) -> Vec<crate::status::Piece> {
+        use crate::status::Piece;
+        let theme = &self.theme;
+        let strong = style.fg(theme.base().fg.unwrap_or(Color::Reset)).add_modifier(Modifier::BOLD);
+        let plain = |text: String| vec![Span::styled(text, style)];
+        let orange = style.fg(Color::Indexed(214));
+        let green = style.fg(theme.change_color(false));
+        let red = style.fg(theme.change_color(true));
+        let mut pieces = Vec::new();
+
+        // Where you are.
+        let mode = match self.panes {
+            _ if self.unified => "UNIFIED",
+            Panes::Both => "",
+            Panes::Old => "OLD SIDE ONLY",
+            Panes::New => "NEW SIDE ONLY",
+        };
+        pieces.push(Piece::left(9, vec![Span::styled(mode, strong)]));
+        if let Some(state) = self.files.get(file) {
+            let mut spans = vec![Span::styled(fit_path(&state.diff.new_name, 40), strong)];
+            if self.files.len() > 1 {
+                spans.push(Span::styled(format!(" {}/{}", file + 1, self.files.len()), style));
+            }
+            pieces.push(Piece::left(10, spans));
+        }
+        if !self.stream.blocks.is_empty() {
+            pieces.push(Piece::left(9, plain(format!("change {}/{}", self.current_change(), self.stream.blocks.len()))));
+        }
+        if let Some((_, line)) = self.focus().filter(|&(f, _)| f == file) {
+            pieces.push(Piece::left(4, plain(format!("line {}", line + 1))));
+        }
+        if let Some(compared) = &self.compared {
+            pieces.push(Piece::left(5, plain(compared.clone())));
+        }
+        let selected = self.selected_lines();
+        if selected > 0 {
+            pieces.push(Piece::left(8, plain(format!("{selected} {} selected", if selected == 1 { "line" } else { "lines" }))));
+        }
+
+        // What needs you.
+        let real = &self.notes[..self.label_start];
+        let undecided = real.iter().filter(|n| n.is_undecided()).count();
+        if undecided > 0 {
+            pieces.push(Piece::left(8, vec![Span::styled(format!("{undecided} {} to decide", if undecided == 1 { "finding" } else { "findings" }), orange)]));
+        }
+        let questions = real.iter().filter(|n| n.is_question() && n.is_open()).count();
+        if questions > 0 {
+            pieces.push(Piece::left(7, vec![Span::styled(format!("{questions} {} waiting", if questions == 1 { "question" } else { "questions" }), orange)]));
+        }
+        let open = real.iter().filter(|n| n.is_open() && !n.is_question() && !n.is_undecided()).count();
+        match (open, real.len()) {
+            (_, 0) => {}
+            (0, all) => pieces.push(Piece::left(7, plain(format!("{all} {}", if all == 1 { "note" } else { "notes" })))),
+            (open, _) => pieces.push(Piece::left(7, plain(format!("{open} open {}", if open == 1 { "note" } else { "notes" })))),
+        }
+        if self.claude_waiting {
+            pieces.push(Piece::left(6, vec![Span::styled("● Claude listening", green)]));
+        }
+        if let Some(pr) = &self.pull_request {
+            pieces.push(Piece::left(7, plain(format!("PR #{}", pr.number))));
+        }
+        if let Some(checks) = &self.checks {
+            let color = if checks.contains('✗') || checks.contains("fail") { red } else if checks.contains('✓') { green } else { style };
+            pieces.push(Piece::left(6, vec![Span::styled(checks.clone(), color)]));
+        }
+
+        // Progress and data.
+        let total = self.stream.blocks.len();
+        if total > 0 {
+            let done = self.files.iter().map(|f| f.block_reviewed.iter().filter(|&&r| r).count()).sum::<usize>();
+            let color = if done == total { green } else { style };
+            pieces.push(Piece::left(6, vec![Span::styled(crate::status::bar(done, total, 6), color), Span::styled(format!(" {done}/{total} reviewed"), style)]));
+        }
+        if let (Some(tour), stop) = (&self.tour, self.tour_stop) {
+            if !tour.stops.is_empty() {
+                let text = match stop {
+                    Some(stop) => format!("tour {}/{}", stop + 1, tour.stops.len()),
+                    None => format!("tour of {} stops", tour.stops.len()),
+                };
+                pieces.push(Piece::left(5, plain(text)));
+            }
+        }
+        let coverable: usize = self.files.iter().map(|f| f.coverable).sum();
+        if coverable > 0 {
+            let uncovered: usize = self.files.iter().map(|f| f.new_uncovered.iter().filter(|&&u| u).count()).sum();
+            let percent = (coverable - uncovered) * 100 / coverable;
+            let stale = if self.coverage_stale { " (coverage older than the changes)" } else { "" };
+            pieces.push(Piece::left(4, vec![Span::styled(format!("{percent}% tested{stale}"), if uncovered > 0 { orange } else { green })]));
+        }
+        let (added, removed) = self.files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
+        pieces.push(Piece::left(3, vec![Span::styled(format!("+{added}"), green), Span::styled(" ", style), Span::styled(format!("−{removed}"), red)]));
+        if self.watching {
+            pieces.push(Piece::left(4, plain(format!("live, updated {}", crate::status::ago(self.updated.elapsed().as_secs())))));
+        }
+        match self.moves.len() {
+            0 => {}
+            n => pieces.push(Piece::left(2, plain(format!("{n} {}", if n == 1 { "move" } else { "moves" })))),
+        }
+        match self.repeats.len() {
+            0 => {}
+            n => pieces.push(Piece::left(2, plain(format!("{n} repeated {}", if n == 1 { "edit" } else { "edits" })))),
+        }
+        if self.hscroll > 0 {
+            pieces.push(Piece::left(1, plain(format!("col {}", self.hscroll + 1))));
+        }
+
+        // Keys for this spot, the most useful first; the key list always.
+        let keys = self.here_keys();
+        let count = keys.len();
+        for (i, (key, text)) in keys.into_iter().enumerate() {
+            pieces.push(Piece::right(5 + (count - i).min(3) as u8, vec![Span::styled(key, strong), Span::styled(format!(" {text}"), style)]));
+        }
+        pieces.push(Piece::right(10, vec![Span::styled("K", strong), Span::styled(" keys", style)]));
+        pieces
+    }
+
+    /// The keys that act on what is on screen now, most useful first.
+    fn here_keys(&self) -> Vec<(&'static str, &'static str)> {
+        let mut keys = Vec::new();
+        if self.tour_stop.is_some() {
+            keys.extend([("t", "next stop"), ("T", "back")]);
+        }
+        let picked = self.picked_note.filter(|&n| n < self.notes.len() && self.note_on_screen(n));
+        match picked {
+            Some(note) if self.notes[note].is_undecided() => keys.extend([("F", "fix"), ("D", "dismiss"), ("}", "next note")]),
+            Some(_) => keys.extend([("}/{", "notes"), ("x", "delete")]),
+            None => {}
+        }
+        if self.selection.is_some() {
+            keys.extend([("a", "note"), ("?", "ask"), ("y", "copy"), ("Esc", "clear")]);
+            return keys;
+        }
+        if let Some((file, block)) = self.current_change().checked_sub(1).and_then(|i| self.change_at(i)) {
+            let state = &self.files[file];
+            let b = state.diff.model.blocks[block];
+            let moved = state.old_moved[b.a0..b.a1].iter().chain(&state.new_moved[b.b0..b.b1]).any(Option::is_some);
+            if moved {
+                keys.push(("m", "other end"));
+            }
+            if state.block_repeat[block].is_some() {
+                keys.push(("r", "every place"));
+            }
+            if state.new_uncovered[b.b0..b.b1].iter().any(|&u| u) {
+                keys.push(("U", "untested"));
+            }
+            if b.a0 < b.a1 && self.old_revision.is_some() && (state.block_recent[block] || keys.len() < 3) {
+                keys.push(("B", "who wrote it"));
+            }
+            keys.push(("R", if state.block_reviewed[block] { "unmark" } else { "reviewed" }));
+        }
+        if picked.is_none() {
+            keys.push(("a", "note"));
+        }
+        keys.push(("n", "next change"));
+        // Keys that go to what the data on the left counts, from anywhere.
+        let (has_f, has_u) = (keys.iter().any(|(k, _)| *k == "F"), keys.iter().any(|(k, _)| *k == "U"));
+        if !has_f && self.notes[..self.label_start].iter().any(|n| n.is_undecided()) {
+            keys.insert(0, ("F", "next finding"));
+        }
+        if self.tour_stop.is_none() && self.tour.as_ref().is_some_and(|t| !t.stops.is_empty()) {
+            keys.push(("t", "tour"));
+        }
+        if !has_u && self.files.iter().any(|f| f.new_uncovered.contains(&true)) {
+            keys.push(("U", "next untested"));
+        }
+        keys
+    }
+
+    /// Keys in the key list: type to filter, arrows scroll, Esc clears then closes.
+    fn apply_help_key(&mut self, key: &KeyEvent, first: usize) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.help_height.saturating_sub(1).max(1);
+        // The last first row: the one that shows the end of the list at the bottom.
+        let last = crate::status::help_rows(&self.help_filter).len().saturating_sub(self.help_height);
+        self.help = match key.code {
+            KeyCode::Esc if !self.help_filter.is_empty() => {
+                self.help_filter.clear();
+                Some(0)
+            }
+            KeyCode::Esc | KeyCode::Enter | KeyCode::F(1) => None,
+            KeyCode::Char('c') if ctrl => None,
+            KeyCode::Down => Some((first + 1).min(last)),
+            KeyCode::Char('n' | 'j') if ctrl => Some((first + 1).min(last)),
+            KeyCode::Up => Some(first.saturating_sub(1)),
+            KeyCode::Char('p' | 'k') if ctrl => Some(first.saturating_sub(1)),
+            KeyCode::PageDown => Some((first + page).min(last)),
+            KeyCode::PageUp => Some(first.saturating_sub(page)),
+            KeyCode::Backspace => {
+                self.help_filter.pop();
+                Some(0)
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.help_filter.push(c);
+                Some(0)
+            }
+            _ => Some(first),
+        };
+    }
+
     fn apply_picker(&mut self, key: &KeyEvent, selected: usize) {
         if key.kind == KeyEventKind::Release {
             return;
@@ -4192,6 +4418,13 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
         pull_request: settings.pull_request.clone(),
         checks: None,
         review: None,
+        compared: settings.compared.clone(),
+        watching: settings.reloads.is_some(),
+        updated: std::time::Instant::now(),
+        claude_waiting: crate::notes::claude_waiting(&settings.notes_file),
+        help: None,
+        help_filter: String::new(),
+        help_height: 1,
     };
     app.load_notes();
     app.mark_reviewed();
@@ -4204,6 +4437,7 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
     app.picked_change = (!app.stream.blocks.is_empty()).then_some(0);
     let mut last_image: Option<(bool, usize, View)> = None;
     let mut notes_checked = std::time::Instant::now();
+    let mut status_age: Option<String> = None;
 
     loop {
         let size = term.size()?;
@@ -4234,6 +4468,7 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
         }
         app.note_width = note_width;
         app.editor_columns = note_editor_columns(area);
+        app.help_height = (area.height as usize).saturating_sub(6).max(1);
         let max = app.stream.scroll.max_position(body_rows);
         app.position = app.position.min(max);
         let (left_top, right_top) = app.stream.scroll.tops(app.position);
@@ -4274,11 +4509,14 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
             if let Some(draft) = &app.note_draft {
                 draw_note_editor(buf, area, &app, draft);
             }
+            if let Some(first) = app.help {
+                draw_help(buf, area, &app, first);
+            }
         })?;
 
         if graphics == Graphics::Kitty {
             // The lists cover the ribbon column, so the image comes down while one is open.
-            let wanted = (app.picker.is_none() && app.note_list.is_none() && app.note_draft.is_none() && app.repeat_list.is_none() && app.history_list.is_none()).then_some((app.whole_file, app.generation, view));
+            let wanted = (app.picker.is_none() && app.note_list.is_none() && app.note_draft.is_none() && app.repeat_list.is_none() && app.history_list.is_none() && app.help.is_none()).then_some((app.whole_file, app.generation, view));
             if wanted != last_image {
                 let backend = term.backend_mut();
                 match wanted {
@@ -4302,6 +4540,14 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
             if notes_checked.elapsed() >= Duration::from_secs(1) {
                 notes_checked = std::time::Instant::now();
                 if app.refresh_notes() {
+                    break;
+                }
+                // The status line shows whether Claude waits, and how old the changes are.
+                let waiting = crate::notes::claude_waiting(&app.notes_file);
+                let age = app.watching.then(|| crate::status::ago(app.updated.elapsed().as_secs()));
+                if waiting != app.claude_waiting || age != status_age {
+                    app.claude_waiting = waiting;
+                    status_age = age;
                     break;
                 }
             }

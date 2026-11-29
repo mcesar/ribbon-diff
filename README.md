@@ -86,6 +86,17 @@ When stdout is not a terminal (a pipe, a pager), ribbon prints a plain unified d
 
 ## Keys
 
+`K` or `F1` lists every key, by group; type to filter the list (`copy`, `note`, `fold`).
+
+The status line shows, from the left: the file and the change you are on, what the diff
+compares (`main → working tree`, `staged changes`, a commit), and data about the review: open
+notes, findings to decide, questions that wait for an answer, `● Claude listening` while a
+`ribbon wait` runs, the pull request's checks, how many changes are reviewed, the share of
+changed lines that ran in the tests, the size of the diff, and with `--watch` how long ago the
+changes were read. On the right are the keys that act on what is on screen: `F`/`D` on a
+finding, `m` on moved code, `U` on lines no test ran, `t`/`T` during a tour. When the
+terminal is narrow, the least important pieces go first.
+
 | Key | Action |
 | --- | --- |
 | `j` / `k`, arrows, mouse wheel | scroll |
@@ -126,6 +137,7 @@ When stdout is not a terminal (a pipe, a pager), ribbon prints a plain unified d
 | `P` | in `ribbon pr`: review the pull request (comment, approve, or request changes) with the open notes as comments |
 | `Ctrl-P` | while typing a note in `ribbon pr`: post it as a comment at once |
 | `F` / `D` | on a code-review finding: fix it (Claude does) / dismiss it, then go to the next one; with no finding picked, go to the next one |
+| `K`, `F1` | list of every key; type to filter it |
 | `q` | quit (in per-file mode, git opens the next file) |
 | `Q` | quit and stop git difftool's file loop |
 
