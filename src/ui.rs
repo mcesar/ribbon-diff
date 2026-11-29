@@ -4666,7 +4666,7 @@ mod tests {
     }
 
     #[test]
-    fn notes_keep_both_sides_level_and_open_their_fold() {
+    fn notes_keep_both_sides_level_and_fold_around_them() {
         let numbers = |n: usize| (1..=n).map(|i| format!("{i}\n")).collect::<String>();
         let files = vec![file("a.ts", &numbers(30), &numbers(30).replace("\n20\n", "\ntwenty\n"))];
         let note = |line: usize, old_side: bool, note: usize, rows: usize| NoteRows { file: 0, old_side, line, note, rows };
@@ -4677,8 +4677,12 @@ mod tests {
         let at = |rows: &[Row], r: Row| rows.iter().position(|x| *x == r).unwrap();
         let (left, right) = (&stream.left, &stream.right);
         assert_eq!(&right[at(right, Row::Line(0, 4)) + 1..][..2], [Row::Note(0, 0), Row::Note(0, 1)]);
-        // The other side gets blank rows, so line 6 stays level.
-        assert_eq!(at(left, Row::Line(0, 5)), at(right, Row::Line(0, 5)));
+        // The note shows with the two lines above it; the rest of the fold stays folded.
+        assert!(matches!(right[at(right, Row::Line(0, 2)) - 1], Row::Fold(0, 2, _)));
+        assert!(!right.contains(&Row::Line(0, 5)));
+        // The other side gets blank rows, so the fold after the note stays level.
+        let fold_after = |rows: &[Row]| at(rows, Row::Line(0, 4)) + rows[at(rows, Row::Line(0, 4))..].iter().position(|r| matches!(r, Row::Fold(..))).unwrap();
+        assert_eq!(fold_after(left), fold_after(right));
         assert_eq!(&left[at(left, Row::Line(0, 19)) + 1..][..3], [Row::Note(1, 0), Row::Note(1, 1), Row::Note(1, 2)]);
         // Inside the change only the old side grows, and the line after it is level by scrolling.
         let block = stream.blocks[0];

@@ -427,8 +427,9 @@ impl Display {
                     self.left.push(Item::Line(a));
                     self.right.push(Item::Line(b));
                 }
-                _ if opened.folds.contains(&b) || opened.new.range(b..line_b).next().is_some() || opened.old.range(a..line_a).next().is_some() => {
-                    self.unfolded(model, (a, line_a), (b, line_b))
+                _ if opened.folds.contains(&b) => self.unfolded(model, (a, line_a), (b, line_b)),
+                _ if opened.new.range(b..line_b).next().is_some() || opened.old.range(a..line_a).next().is_some() => {
+                    self.fold_around(model, (a, line_a), (b, line_b), opened)
                 }
                 (hidden_a, hidden_b) => {
                     self.folds.push((self.left.len(), self.right.len(), b));
@@ -444,6 +445,53 @@ impl Display {
         }
     }
 }
+
+impl Display {
+    /// A hidden stretch with lines that must show (lines with notes): each of them shows with
+    /// the lines just above it, and the rest folds. A stretch with a quiet change in it shows
+    /// whole, since its sides do not pair line by line.
+    fn fold_around(&mut self, model: &Model, (a0, a1): (usize, usize), (b0, b1): (usize, usize), opened: &Keep) {
+        if a1 - a0 != b1 - b0 || model.quiet.iter().any(|q| q.a0 < a1 && q.a1 > a0) {
+            return self.unfolded(model, (a0, a1), (b0, b1));
+        }
+        let mut kept: Vec<usize> = opened.new.range(b0..b1).copied().chain(opened.old.range(a0..a1).map(|a| b0 + (a - a0))).collect();
+        kept.sort_unstable();
+        // Shown stretches, as new lines `start..end`.
+        let mut shown: Vec<(usize, usize)> = Vec::new();
+        for line in kept {
+            let start = line.saturating_sub(KEPT_ABOVE).max(b0);
+            match shown.last_mut() {
+                Some(last) if start <= last.1 + 1 => last.1 = last.1.max(line + 1),
+                _ => shown.push((start, line + 1)),
+            }
+        }
+        let shift = |b: usize| a0 + (b - b0);
+        let mut b = b0;
+        for (start, end) in shown.into_iter().chain([(b1, b1)]) {
+            match start - b {
+                0 => {}
+                1 => {
+                    self.left.push(Item::Line(shift(b)));
+                    self.right.push(Item::Line(b));
+                }
+                _ if opened.folds.contains(&b) => self.unfolded(model, (shift(b), shift(start)), (b, start)),
+                hidden => {
+                    self.folds.push((self.left.len(), self.right.len(), b));
+                    self.left.push(Item::Fold(hidden));
+                    self.right.push(Item::Fold(hidden));
+                }
+            }
+            for line in start..end {
+                self.left.push(Item::Line(shift(line)));
+                self.right.push(Item::Line(line));
+            }
+            b = end;
+        }
+    }
+}
+
+/// Lines shown above a line with a note, inside a fold.
+const KEPT_ABOVE: usize = 2;
 
 /// The old line paired with unchanged new line `b`, counting from a point where both sides are
 /// level. None inside a quiet change (one whose differences are ignored).
@@ -702,7 +750,11 @@ mod tests {
         let folded = Display::new(&m, Some(2));
         assert_eq!(folded.folds, vec![(0, 0, 0), (6, 6, 17)]);
         let opened = Display::with_open(&m, Some(2), &Keep { folds: HashSet::from([17]), ..Keep::default() });
-        assert_eq!(opened.right, Display::with_open(&m, Some(2), &Keep { new: BTreeSet::from([25]), ..Keep::default() }).right);
+        // A note keeps its line and the two above it; the rest of the fold stays folded.
+        let noted = Display::with_open(&m, Some(2), &Keep { new: BTreeSet::from([25]), ..Keep::default() });
+        assert_eq!(noted.folds, vec![(0, 0, 0), (6, 6, 17), (10, 10, 26)]);
+        assert_eq!(noted.right[7..10], [Item::Line(23), Item::Line(24), Item::Line(25)]);
+        assert_eq!(noted.right[6], Item::Fold(6));
         assert_eq!(opened.folds, vec![(0, 0, 0)]);
         assert_eq!(opened.right.len(), 1 + 2 + 1 + 2 + 13);
         assert!(opened.right.ends_with(&[Item::Line(28), Item::Line(29)]));
