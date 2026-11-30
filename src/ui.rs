@@ -1305,12 +1305,25 @@ fn draw_picker(buf: &mut Buffer, area: Rect, app: &App, selected: usize) {
     clear(buf, Rect::new(x, y, width, height), frame);
     let count = app.files.len();
     let noun = if count == 1 { "changed file" } else { "changed files" };
-    let title = if app.picker_filter.is_empty() {
-        format!(" {count} {noun}  (type to filter, ↑/↓ move, Enter open, Esc close)")
+    let bold = frame.add_modifier(Modifier::BOLD);
+    // Totals of the files listed: every file, or the ones the filter keeps.
+    let (changes, added, removed) = shown.iter().fold((0, 0, 0), |(c, a, r), &i| {
+        let file = &app.files[i];
+        (c + file.diff.model.blocks.len(), a + file.added, r + file.removed)
+    });
+    let (head, tail) = if app.picker_filter.is_empty() {
+        (format!(" {count} {noun}  "), "  (type to filter, ↑/↓ move, Enter open, Esc close)".to_owned())
     } else {
-        format!(" {}/{count} {noun}  filter: {}█   (Esc clears)", shown.len(), app.picker_filter)
+        (format!(" {}/{count} {noun}  ", shown.len()), format!("  filter: {}█   (Esc clears)", app.picker_filter))
     };
-    buf.set_line(x, y, &Line::styled(title, frame.add_modifier(Modifier::BOLD)), width);
+    let title = Line::from(vec![
+        Span::styled(head, bold),
+        Span::styled(format!("{changes} {}  ", if changes == 1 { "change" } else { "changes" }), bold.fg(theme.muted())),
+        Span::styled(format!("+{added} "), bold.fg(theme.change_color(false))),
+        Span::styled(format!("-{removed}"), bold.fg(theme.change_color(true))),
+        Span::styled(tail, bold),
+    ]);
+    buf.set_line(x, y, &title, width);
 
     let rows = (height - 2) as usize;
     let first = selected.saturating_sub(rows.saturating_sub(1));
