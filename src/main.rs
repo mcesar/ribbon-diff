@@ -90,6 +90,9 @@ OPTIONS:
                                 auto (the default) is unified in terminals under 120 columns
     --wrap                      wrap long lines (the w key switches it)
     --no-moved                  do not show moved code in its own color
+    --exclude GLOB              leave out the files that match: *.test.ts, package-lock.json,
+                                a folder name (again for more; --no-exclude drops them all,
+                                with the ones in the config file)
     --recent-days N             label removed code younger than N days (default: 30; 0: never)
     --coverage FILE             an lcov file: mark added lines no test runs (default:
                                 coverage/lcov.info or lcov.info at the top, when there)
@@ -137,7 +140,8 @@ KEYS:
 
 CONFIG:
     ~/.config/ribbon/config.toml sets defaults with the long option names, such as
-    context = 5, ignore-comments = true, layout = \"split\", watch = \"500ms\". A [keys] table
+    context = 5, ignore-comments = true, layout = \"split\", watch = \"500ms\",
+    exclude = [\"*.test.ts\", \"*.spec.ts\"]. A [keys] table
     makes one key act as another: \"ctrl-d\" = \"pagedown\". The command line wins over the file.
 
 SEND (to a ribbon started with --listen; lines are 1-based, --old means the old version):
@@ -190,6 +194,8 @@ struct Options {
     coverage: Option<PathBuf>,
     /// `ribbon pr`: the pull request shown.
     pull_request: Option<github::PullRequest>,
+    /// Paths to leave out, as `exclude` patterns (see `config::excluded`).
+    exclude: Vec<String>,
 }
 
 fn parse_layout(text: &str) -> anyhow::Result<LayoutMode> {
@@ -232,6 +238,10 @@ fn apply_config(options: &mut Options, table: &toml::Table) -> anyhow::Result<()
             "moved" => options.moved = flag(value)?,
             "recent-days" => options.recent_days = number(value)? as u64,
             "coverage" => options.coverage = Some(text(value)?.into()),
+            "exclude" => {
+                let patterns = value.as_array().context("exclude must be a list, like [\"*.test.ts\"]")?;
+                options.exclude = patterns.iter().map(&text).collect::<anyhow::Result<_>>()?;
+            }
             "listen" => {
                 options.listen = match value {
                     Value::Boolean(on) => on.then(PathBuf::new),
@@ -280,6 +290,7 @@ fn parse_args() -> anyhow::Result<Option<Options>> {
         moved: true,
         recent_days: 30,
         coverage: None,
+        exclude: Vec::new(),
     };
     let config = config::load()?;
     apply_config(&mut options, &config).with_context(|| format!("in {}", config::path().unwrap_or_default().display()))?;
@@ -320,6 +331,9 @@ fn parse_args() -> anyhow::Result<Option<Options>> {
             }
             "--wrap" => options.wrap = true,
             "--no-moved" => options.moved = false,
+            "--exclude" => options.exclude.push(args.next().context("--exclude needs a pattern")?),
+            _ if arg.starts_with("--exclude=") => options.exclude.push(arg["--exclude=".len()..].to_owned()),
+            "--no-exclude" => options.exclude.clear(),
             "--coverage" => options.coverage = Some(args.next().context("--coverage needs an lcov file")?.into()),
             "--recent-days" => {
                 options.recent_days = args.next().context("--recent-days needs a number")?.parse().context("--recent-days needs a number")?
@@ -616,7 +630,12 @@ fn model_for(pair: &Pair, options: &Options, highlighter: &Highlighter) -> Model
 /// the first load does: later loads happen while the viewer is on screen.
 fn load(options: &Options, highlighter: &Highlighter, report: bool) -> anyhow::Result<Vec<(Pair, Model)>> {
     // Read both sides now: git deletes its temporary files when this process exits.
-    let pairs = read_pairs(options)?;
+    let mut pairs = read_pairs(options)?;
+    // By the new name; a deleted file by its old one.
+    pairs.retain(|pair| {
+        let name = if pair.new_name.is_empty() || pair.new_name == "/dev/null" { &pair.old_name } else { &pair.new_name };
+        !config::excluded(name, &options.exclude)
+    });
 
     let mut text_pairs = Vec::new();
     for pair in pairs {

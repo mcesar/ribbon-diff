@@ -78,6 +78,47 @@ pub fn parse_key(spec: &str) -> anyhow::Result<Key> {
     Ok((code, modifiers))
 }
 
+/// True when a path matches an `exclude` pattern: `*` matches any text (`/` too), `?` one
+/// character. A pattern matches the whole path, its end after a `/` (`*.test.ts`,
+/// `package-lock.json`), or a folder in it (`generated`, `src/vendor`).
+pub fn excluded(path: &str, patterns: &[String]) -> bool {
+    let starts = std::iter::once(0).chain(path.match_indices('/').map(|(i, _)| i + 1));
+    let tails: Vec<&str> = starts.map(|start| &path[start..]).collect();
+    patterns.iter().any(|pattern| {
+        tails.iter().any(|tail| {
+            let folders = tail.match_indices('/').map(|(i, _)| &tail[..i]);
+            glob(pattern.as_bytes(), tail.as_bytes()) || folders.into_iter().any(|folder| glob(pattern.as_bytes(), folder.as_bytes()))
+        })
+    })
+}
+
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    // Where the last `*` was, and the text it matched up to, to try again with one more.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p, t));
+                p += 1;
+            }
+            Some(&c) if c == b'?' || c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match star {
+                Some((sp, st)) => {
+                    p = sp + 1;
+                    t = st + 1;
+                    star = Some((sp, st + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +130,17 @@ mod tests {
         assert_eq!(parse_key("pagedown").unwrap(), (KeyCode::PageDown, KeyModifiers::NONE));
         assert_eq!(parse_key("-").unwrap(), (KeyCode::Char('-'), KeyModifiers::NONE));
         assert!(parse_key("nope").is_err());
+    }
+
+    #[test]
+    fn excludes_paths() {
+        let patterns: Vec<String> = ["*.test.ts", "package-lock.json", "generated", "src/vendor"].map(String::from).to_vec();
+        for path in ["a/b/c.test.ts", "x.test.ts", "frontend/package-lock.json", "a/generated/x.rs", "src/vendor/y.c", "app/src/vendor/y.c"] {
+            assert!(excluded(path, &patterns), "{path}");
+        }
+        for path in ["a/c.test.tsx", "my-package-lock.json", "generated.rs", "src/vendors/y.c", "c.ts"] {
+            assert!(!excluded(path, &patterns), "{path}");
+        }
+        assert!(excluded("a/b.spec.ts", &["*.spec.?s".into()]));
     }
 }

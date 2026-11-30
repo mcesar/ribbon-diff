@@ -208,6 +208,7 @@ no ribbon listening, `note` and `finding` write `.ribbon/notes.json` directly.
 - `--layout auto|split|unified`: two sides with ribbons, or one column. `auto` (the default) is unified in terminals under 120 columns; `s` switches.
 - `--wrap`: start with long lines wrapped.
 - Repeated edits: when the same edit is made in many places (such as `fetch(url)` → `fetch(url, ctx)` in 30 calls, or the same import added to 10 files), the first place gets a label with the count, the other places show dimmer, and `n`/`N` skip them. `r` lists the places. Edits are the same when their removed and added words are the same, ignoring spacing; tiny edits (under 4 characters, like `1` → `2`) don't count.
+- `--exclude GLOB`: leave out the files that match. `*` matches any text, `/` too, and `?` one character. A pattern matches the whole path, its end (`*.test.ts`, `package-lock.json`), or a folder in it (`generated`). Give it again for more patterns. `exclude = [...]` in the config file sets them for every ribbon, and `--no-exclude` drops them for one run.
 - `--no-moved`: do not mark moved code. By default, a removed block that comes back as added lines elsewhere (in the same file or another one, with any indentation) shows in purple on both sides instead of red and green, like `git diff --color-moved`; `m` selects its other end. A block needs at least 20 letters and digits to count, so a lone `}` is not a move. `moved = false` in the config file turns it off.
 - `--scroll-off N`: rows kept above a change, a match, or a note the view jumps to, and around the end of a keyboard selection (default 3).
 - `--agent-context FILE`: show notes from an agent beside the diff, read-only (Hunk's agent-context JSON).
@@ -228,6 +229,7 @@ layout = "split"
 watch = "500ms"   # or true
 scroll-off = 4
 wrap = true
+exclude = ["*.test.ts", "*.spec.ts"]   # files to leave out
 
 [keys]            # a key = the key it acts as
 "ctrl-d" = "pagedown"
