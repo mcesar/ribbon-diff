@@ -983,7 +983,16 @@ fn draw_note_row(buf: &mut Buffer, area: Rect, code_x: u16, app: &App, index: us
     let picked = app.picked_note == Some(index);
     let bar = if picked { "█ " } else { "▌ " };
     let width = area.width.saturating_sub(code_x - area.x);
-    let line = Line::from(vec![Span::styled(bar, panel.fg(accent)), Span::styled(text.clone(), style)]);
+    let mut spans = vec![Span::styled(bar, panel.fg(accent)), Span::styled(text.clone(), style)];
+    // An open question: say whether a Claude session is there to answer it.
+    if matches!(kind, notes::Part::Title) && note.is_question() && note.is_open() && index < app.label_start {
+        spans.push(if app.claude_waiting {
+            Span::styled(format!(" · {} Claude is answering", spinner()), panel.fg(Color::Green))
+        } else {
+            Span::styled(" · no Claude session is listening (ribbon wait)", panel.fg(theme.muted()))
+        });
+    }
+    let line = Line::from(spans);
     buf.set_line(code_x, area.y, &line, width);
 }
 
@@ -1164,6 +1173,7 @@ fn draw_status(buf: &mut Buffer, area: Rect, app: &App, file: usize) {
         _ if app.goto.is_some() => {
             app.goto.as_ref().map(|text| format!(" :{text}█   line: 42  lines: 40-52  old side: o42  other file: main.rs:42   Enter go  Esc cancel"))
         }
+        _ if app.job.is_some() => app.job.as_ref().map(|job| format!(" {} {}…   Esc stop waiting", spinner(), job.label)),
         (Some(notice), _) => Some(format!(" {notice}")),
         (None, Some(found)) if found.editing => {
             Some(format!(" /{}█   {} matches   Enter done  Esc cancel", found.query, found.matches.len()))
@@ -1576,6 +1586,25 @@ struct App {
     help_filter: String,
     /// Rows the key list can show, from the last frame.
     help_height: usize,
+    /// Slow work running in the background, shown with a spinner on the status line.
+    job: Option<Job>,
+}
+
+/// What a background job does with its result, on the main thread.
+type Finish = Box<dyn FnOnce(&mut App) + Send>;
+
+/// Slow work (a lookup, a post to GitHub) that runs in a thread, so the screen stays live.
+struct Job {
+    /// What it does, such as "looking up Foo".
+    label: String,
+    done: mpsc::Receiver<Finish>,
+}
+
+/// One frame of a spinner, from the clock, so every spinner on screen turns together.
+fn spinner() -> char {
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    FRAMES[(millis / 100 % FRAMES.len() as u128) as usize]
 }
 
 /// `P`: the notes to post, then the verdict picked, then the summary typed.
@@ -2725,48 +2754,54 @@ impl App {
     /// are no longer tasks for Claude.
     fn post(&mut self, notes: &[usize], verdict: crate::github::Verdict, summary: &str) {
         let Some(pr) = self.pull_request.clone() else { return };
-        let chosen: Vec<&Note> = notes.iter().filter_map(|&n| self.notes.get(n)).collect();
-        let result = crate::github::commentable(&pr).and_then(|lines| {
-            let (comments, elsewhere) = crate::github::review(&chosen, &lines);
-            let count = comments.len();
-            crate::github::post_review(&pr, verdict, summary, comments, &elsewhere).map(|url| (url, count, elsewhere.len()))
+        let chosen: Vec<Note> = notes.iter().filter_map(|&n| self.notes.get(n).cloned()).collect();
+        let summary = summary.to_owned();
+        self.start_job(format!("posting the review to PR #{}", pr.number), move || {
+            let refs: Vec<&Note> = chosen.iter().collect();
+            let result = crate::github::commentable(&pr).and_then(|lines| {
+                let (comments, elsewhere) = crate::github::review(&refs, &lines);
+                let count = comments.len();
+                crate::github::post_review(&pr, verdict, &summary, comments, &elsewhere).map(|url| (url, count, elsewhere.len()))
+            });
+            let ids: Vec<String> = chosen.iter().filter_map(|n| n.id.clone()).collect();
+            Box::new(move |app: &mut App| match result {
+                Ok((url, on_lines, in_text)) => {
+                    let marked = app.mark_posted(&ids);
+                    let text = if in_text > 0 { format!(", {in_text} in the review text (lines not in the diff)") } else { String::new() };
+                    let comments = if on_lines == 1 { "1 comment".to_owned() } else { format!("{on_lines} comments") };
+                    app.notice = Some(match marked {
+                        Ok(()) => format!("posted the review ({}) with {comments}{text}: {url}", verdict.name()),
+                        Err(error) => format!("posted ({url}), but could not mark the notes: {error:#}"),
+                    });
+                }
+                Err(error) => app.notice = Some(format!("{error:#}")),
+            })
         });
-        match result {
-            Ok((url, on_lines, in_text)) => {
-                let ids: Vec<String> = chosen.iter().filter_map(|n| n.id.clone()).collect();
-                let marked = self.mark_posted(&ids);
-                let text = if in_text > 0 { format!(", {in_text} in the review text (lines not in the diff)") } else { String::new() };
-                let comments = if on_lines == 1 { "1 comment".to_owned() } else { format!("{on_lines} comments") };
-                self.notice = Some(match marked {
-                    Ok(()) => format!("posted the review ({}) with {comments}{text}: {url}", verdict.name()),
-                    Err(error) => format!("posted ({url}), but could not mark the notes: {error:#}"),
-                });
-            }
-            Err(error) => self.notice = Some(format!("{error:#}")),
-        }
     }
 
     /// Ctrl-P while typing a note: post that note as a comment at once, not in a review.
     fn post_now(&mut self, note: usize) {
         let Some(pr) = self.pull_request.clone() else { return };
-        let Some(found) = self.notes.get(note) else { return };
-        let result = crate::github::commentable(&pr).and_then(|lines| {
-            let (mut comments, _) = crate::github::review(&[found], &lines);
-            if comments.is_empty() {
-                anyhow::bail!("note saved; its lines are not in the pull request's diff, so it can only go in the review text (P)");
-            }
-            crate::github::post_comment(&pr, comments.remove(0))
+        let Some(found) = self.notes.get(note).cloned() else { return };
+        self.start_job(format!("posting the note to PR #{}", pr.number), move || {
+            let result = crate::github::commentable(&pr).and_then(|lines| {
+                let (mut comments, _) = crate::github::review(&[&found], &lines);
+                if comments.is_empty() {
+                    anyhow::bail!("note saved; its lines are not in the pull request's diff, so it can only go in the review text (P)");
+                }
+                crate::github::post_comment(&pr, comments.remove(0))
+            });
+            let ids: Vec<String> = found.id.iter().cloned().collect();
+            Box::new(move |app: &mut App| match result {
+                Ok(url) => {
+                    app.notice = Some(match app.mark_posted(&ids) {
+                        Ok(()) => format!("posted: {url}"),
+                        Err(error) => format!("posted ({url}), but could not mark the note: {error:#}"),
+                    });
+                }
+                Err(error) => app.notice = Some(format!("{error:#}")),
+            })
         });
-        match result {
-            Ok(url) => {
-                let ids: Vec<String> = found.id.iter().cloned().collect();
-                self.notice = Some(match self.mark_posted(&ids) {
-                    Ok(()) => format!("posted: {url}"),
-                    Err(error) => format!("posted ({url}), but could not mark the note: {error:#}"),
-                });
-            }
-            Err(error) => self.notice = Some(format!("{error:#}")),
-        }
     }
 
     fn mark_posted(&mut self, ids: &[String]) -> anyhow::Result<()> {
@@ -3466,6 +3501,13 @@ impl App {
 
     /// Apply one input event. Returns how to quit, if the event quits.
     fn apply(&mut self, event: &Event, page: usize, max: usize) -> Option<Outcome> {
+        if let (Some(job), Event::Key(key)) = (&self.job, event) {
+            if key.code == KeyCode::Esc && key.kind != KeyEventKind::Release {
+                self.notice = Some(format!("stopped waiting: {}", job.label));
+                self.job = None;
+                return None;
+            }
+        }
         if let (Some(first), Event::Key(key)) = (self.help, event) {
             if key.kind != KeyEventKind::Release {
                 self.apply_help_key(key, first);
@@ -4328,6 +4370,26 @@ impl App {
         Some((is_old, file, crate::define::word_at(text, column)?))
     }
 
+    /// Run slow work in a thread; `work` returns what to do with its result. One job at a time.
+    fn start_job(&mut self, label: String, work: impl FnOnce() -> Finish + Send + 'static) {
+        if let Some(job) = &self.job {
+            self.notice = Some(format!("still {}; Esc stops waiting", job.label));
+            return;
+        }
+        let (sender, done) = mpsc::channel();
+        thread::spawn(move || {
+            // The receiver is gone when the person stopped waiting (Esc).
+            let _ = sender.send(work());
+        });
+        self.notice = None;
+        self.job = Some(Job { label, done });
+    }
+
+    /// True when something on screen moves: a job runs, or Claude answers a question.
+    fn spinning(&self) -> bool {
+        self.job.is_some() || (self.claude_waiting && self.notes.iter().any(|n| n.is_question() && n.is_open()))
+    }
+
     /// Look up where the clicked or selected name is defined, and open the definition box.
     fn show_definition(&mut self) {
         let Some((is_old, file, name)) = self.definition_word() else {
@@ -4337,21 +4399,25 @@ impl App {
         let revision = if is_old { self.old_revision.clone() } else { self.new_revision.clone() };
         let diff = &self.files[file].diff;
         let near = if is_old { diff.old_name.clone() } else { diff.new_name.clone() };
-        let names: HashSet<&str> = self.files.iter().flat_map(|f| [f.diff.old_name.as_str(), f.diff.new_name.as_str()]).collect();
-        match crate::define::find(&self.top, revision.as_deref(), &name, &near, &|path| names.contains(path)) {
-            Err(error) => self.notice = Some(format!("cannot look up {name}: {error}")),
-            Ok(results) if results.is_empty() => self.notice = Some(format!("no definition of {name} found")),
-            Ok(results) => {
-                let source = match &revision {
-                    Some(r) if r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()) => r[..10].to_owned(),
-                    Some(r) => r.clone(),
-                    None => "working tree".to_owned(),
-                };
-                let mut view = DefinitionView { name, source, old_side: is_old, results, current: 0, scroll: 0, tokens: Vec::new() };
-                view.color(&self.highlighter);
-                self.definition = Some(view);
-            }
-        }
+        let names: HashSet<String> = self.files.iter().flat_map(|f| [f.diff.old_name.clone(), f.diff.new_name.clone()]).collect();
+        let top = self.top.clone();
+        self.start_job(format!("looking up {name}"), move || {
+            let found = crate::define::find(&top, revision.as_deref(), &name, &near, &|path| names.contains(path));
+            Box::new(move |app: &mut App| match found {
+                Err(error) => app.notice = Some(format!("cannot look up {name}: {error}")),
+                Ok(results) if results.is_empty() => app.notice = Some(format!("no definition of {name} found")),
+                Ok(results) => {
+                    let source = match &revision {
+                        Some(r) if r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()) => r[..10].to_owned(),
+                        Some(r) => r.clone(),
+                        None => "working tree".to_owned(),
+                    };
+                    let mut view = DefinitionView { name, source, old_side: is_old, results, current: 0, scroll: 0, tokens: Vec::new() };
+                    view.color(&app.highlighter);
+                    app.definition = Some(view);
+                }
+            })
+        });
     }
 
     fn apply_definition_key(&mut self, key: &KeyEvent) {
@@ -4687,6 +4753,7 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
         help: None,
         help_filter: String::new(),
         help_height: 1,
+        job: None,
     };
     app.load_notes();
     app.mark_reviewed();
@@ -4699,6 +4766,7 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
     app.picked_change = (!app.stream.blocks.is_empty()).then_some(0);
     let mut last_image: Option<(bool, usize, View)> = None;
     let mut notes_checked = std::time::Instant::now();
+    let mut spun = std::time::Instant::now();
     let mut status_age: Option<String> = None;
 
     loop {
@@ -4819,6 +4887,17 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
             }
             if event::poll(Duration::from_millis(50))? {
                 next = Some(event::read()?);
+            } else if let Some(done) = app.job.as_ref().map(|job| job.done.try_recv()).filter(|d| !matches!(d, Err(mpsc::TryRecvError::Empty))) {
+                let label = app.job.take().map(|job| job.label).unwrap_or_default();
+                match done {
+                    Ok(finish) => finish(&mut app),
+                    // The thread died (a panic) without an answer.
+                    Err(_) => app.notice = Some(format!("failed while {label}")),
+                }
+                break;
+            } else if app.spinning() && spun.elapsed() >= Duration::from_millis(100) {
+                spun = std::time::Instant::now();
+                break;
             } else if let Ok(done) = highlights.try_recv() {
                 let file = &mut app.files[done.file];
                 *(if done.is_old { &mut file.old_tokens } else { &mut file.new_tokens }) = done.tokens;
