@@ -649,6 +649,10 @@ pub(crate) struct Theme {
     tint_base: Option<Rgb>,
     /// Comment text: halfway between text and background, so it reads on tinted rows too.
     comment: Color,
+    /// Background of selected text: the text color mixed into the background, so syntax
+    /// colors stay as they are. None when the colors are unknown: then selected text is
+    /// reversed.
+    selection: Option<Color>,
     ribbons: RibbonColors,
 }
 
@@ -671,7 +675,11 @@ impl Theme {
             // Unknown colors mean no tints either, so the palette's gray stays readable.
             _ => Color::DarkGray,
         };
-        Theme { rgb, tint_base, comment, ribbons }
+        let selection = match (rgb, terminal.foreground, terminal.background) {
+            (Some((bg, fg)), _, _) | (None, Some(fg), Some(bg)) => Some(self::rgb(mix(fg, bg, 0.22))),
+            _ => None,
+        };
+        Theme { rgb, tint_base, comment, selection, ribbons }
     }
 
     fn base(&self) -> Style {
@@ -917,10 +925,16 @@ fn draw_side(buf: &mut Buffer, area: Rect, top: usize, app: &App, old_side: bool
                     }
                 }
                 if let Some((from, to)) = app.selected_columns(pane_old_side, at) {
-                    // Selected text is reversed, up to the end of the line.
+                    // Selected text gets the selection background (or is reversed), up to the
+                    // end of the line.
                     let columns = (from, to.min(select::line_width(line)));
-                    paint_columns(buf, code, y, skip, columns, |cell| {
-                        cell.modifier.insert(Modifier::REVERSED);
+                    paint_columns(buf, code, y, skip, columns, |cell| match theme.selection {
+                        Some(bg) => {
+                            cell.set_bg(bg);
+                        }
+                        None => {
+                            cell.modifier.insert(Modifier::REVERSED);
+                        }
                     });
                 }
             }
