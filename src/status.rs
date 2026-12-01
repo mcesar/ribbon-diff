@@ -134,6 +134,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("y", "copy the selection; with none, a menu: path, file name, path:line, change"),
             ("Y", "copy the change as a patch"),
             ("e", "open the editor at the line"),
+            ("i, Ctrl-click, Alt-click", "where the clicked (or selected) name is defined"),
             ("Esc", "clear the selection"),
         ],
     ),

@@ -31,6 +31,8 @@ const TAB: &str = "    ";
 /// How much of the change color goes into a changed row and into its changed words. A faint
 /// row with clearly stronger words keeps the edit itself easy to spot.
 const ROW_TINT: f32 = 0.10;
+/// How much of the text color lightens selected text.
+const SELECTION_TINT: f32 = 0.22;
 const WORD_TINT: f32 = 0.42;
 
 const INSERT: Rgb = [98, 186, 108];
@@ -122,6 +124,8 @@ pub struct Settings {
     pub moved: bool,
     /// The commit the old side comes from, to blame removed lines. None outside git.
     pub old_revision: Option<String>,
+    /// The commit the new side comes from, to look up definitions. None: the working tree.
+    pub new_revision: Option<String>,
     /// Removed code younger than this many days gets a label (0: never).
     pub recent_days: u64,
     /// An lcov file: added lines no test runs are marked.
@@ -649,10 +653,10 @@ pub(crate) struct Theme {
     tint_base: Option<Rgb>,
     /// Comment text: halfway between text and background, so it reads on tinted rows too.
     comment: Color,
-    /// Background of selected text: the text color mixed into the background, so syntax
-    /// colors stay as they are. None when the colors are unknown: then selected text is
-    /// reversed.
-    selection: Option<Color>,
+    /// The text and background colors that selected text is lightened with: the text color
+    /// mixed into each cell's own background, so syntax colors and the change tints stay.
+    /// None when the colors are unknown: then selected text is reversed.
+    selection: Option<(Rgb, Rgb)>,
     ribbons: RibbonColors,
 }
 
@@ -676,7 +680,7 @@ impl Theme {
             _ => Color::DarkGray,
         };
         let selection = match (rgb, terminal.foreground, terminal.background) {
-            (Some((bg, fg)), _, _) | (None, Some(fg), Some(bg)) => Some(self::rgb(mix(fg, bg, 0.22))),
+            (Some((bg, fg)), _, _) | (None, Some(fg), Some(bg)) => Some((fg, bg)),
             _ => None,
         };
         Theme { rgb, tint_base, comment, selection, ribbons }
@@ -925,12 +929,15 @@ fn draw_side(buf: &mut Buffer, area: Rect, top: usize, app: &App, old_side: bool
                     }
                 }
                 if let Some((from, to)) = app.selected_columns(pane_old_side, at) {
-                    // Selected text gets the selection background (or is reversed), up to the
-                    // end of the line.
+                    // Selected text is lightened (or reversed), up to the end of the line.
                     let columns = (from, to.min(select::line_width(line)));
                     paint_columns(buf, code, y, skip, columns, |cell| match theme.selection {
-                        Some(bg) => {
-                            cell.set_bg(bg);
+                        Some((fg, base)) => {
+                            let under = match cell.bg {
+                                Color::Rgb(r, g, b) => [r, g, b],
+                                _ => base,
+                            };
+                            cell.set_bg(rgb(mix(fg, under, SELECTION_TINT)));
                         }
                         None => {
                             cell.modifier.insert(Modifier::REVERSED);
@@ -1178,6 +1185,81 @@ fn draw_status(buf: &mut Buffer, area: Rect, app: &App, file: usize) {
 }
 
 /// The key list: every key by group, filtered by what was typed.
+/// The definition box (`i`, or Ctrl-click or Alt-click on a word): where a name is defined.
+struct DefinitionView {
+    name: String,
+    /// What was searched: "working tree" or a commit.
+    source: String,
+    /// The name was on the old side: Enter goes to the old side of a file in the diff.
+    old_side: bool,
+    results: Vec<crate::define::Definition>,
+    current: usize,
+    /// The first line shown of the current result.
+    scroll: usize,
+    /// The current result's lines, colored.
+    tokens: Vec<Tokens>,
+}
+
+impl DefinitionView {
+    fn color(&mut self, highlighter: &Highlighter) {
+        let definition = &self.results[self.current];
+        self.tokens = highlighter.highlight(&definition.path, &definition.lines);
+    }
+}
+
+/// Where the definition box goes: centered, as tall as its lines (plus a title and a key
+/// row), up to the screen less a margin.
+fn definition_box(area: Rect, lines: usize) -> Rect {
+    let width = area.width.saturating_sub(8).min(120).max(20);
+    let height = (lines as u16 + 2).min(area.height.saturating_sub(4)).max(3);
+    Rect::new(area.x + area.width.saturating_sub(width) / 2, area.y + area.height.saturating_sub(height) / 2, width, height)
+}
+
+fn draw_definition(buf: &mut Buffer, area: Rect, app: &App, view: &DefinitionView) {
+    let theme = &app.theme;
+    let definition = &view.results[view.current];
+    let frame = match theme.rgb {
+        Some(_) => theme.panel(),
+        None => Style::default().bg(Color::Black).fg(Color::Reset),
+    };
+    let rect = definition_box(area, definition.lines.len());
+    clear(buf, rect, frame);
+    let bold = frame.add_modifier(Modifier::BOLD);
+    let count = if view.results.len() > 1 { format!("   {}/{}", view.current + 1, view.results.len()) } else { String::new() };
+    let title = Line::from(vec![
+        Span::styled(format!(" {}", view.name), bold),
+        Span::styled(format!("   {}:{}", definition.path, definition.line), frame),
+        Span::styled(count, bold),
+        Span::styled(format!("   ({})", view.source), frame.fg(theme.muted())),
+    ]);
+    buf.set_line(rect.x, rect.y, &title, rect.width);
+
+    let rows = rect.height.saturating_sub(2) as usize;
+    let last_number = definition.first + definition.lines.len() - 1;
+    let number_width = last_number.to_string().len();
+    for row in 0..rows {
+        let index = view.scroll + row;
+        let (Some(tokens), y) = (view.tokens.get(index), rect.y + 1 + row as u16) else { break };
+        let number = definition.first + index;
+        let number_style = if number == definition.line { bold.fg(theme.change_color(false)) } else { frame.fg(theme.muted()) };
+        let mut spans = vec![Span::styled(format!(" {number:>number_width$}  "), number_style)];
+        spans.extend(styled_tokens(tokens, &[], frame, None, theme));
+        buf.set_line(rect.x, y, &Line::from(spans), rect.width);
+    }
+    let in_diff = app.files.iter().any(|f| if view.old_side { f.diff.old_name == definition.path } else { f.diff.new_name == definition.path });
+    let mut keys = Vec::new();
+    if view.results.len() > 1 {
+        keys.push("n/N other definitions");
+    }
+    if definition.lines.len() > rows {
+        keys.push("j/k scroll");
+    }
+    keys.push(if in_diff { "Enter go there   e edit" } else { "Enter, e edit" });
+    keys.push("Esc close");
+    let footer = format!(" {}", keys.join("   "));
+    buf.set_line(rect.x, rect.y + rect.height - 1, &Line::styled(footer, frame.fg(theme.muted())), rect.width);
+}
+
 fn draw_help(buf: &mut Buffer, area: Rect, app: &App, first: usize) {
     let rows = crate::status::help_rows(&app.help_filter);
     let width = area.width.saturating_sub(8).min(110).max(20);
@@ -1449,6 +1531,15 @@ struct App {
     reviewed: HashSet<String>,
     reviewed_file: PathBuf,
     old_revision: Option<String>,
+    /// The commit the new side comes from; None for the working tree.
+    new_revision: Option<String>,
+    highlighter: Arc<Highlighter>,
+    /// The last place clicked in the code: old side, file, line, and column.
+    clicked: Option<(bool, usize, usize, usize)>,
+    /// The definition box, when open.
+    definition: Option<DefinitionView>,
+    /// The screen, from the last frame, to size the definition box.
+    screen: Rect,
     recent_days: u64,
     /// Blame results from the background, by the file's old name.
     blames: Option<mpsc::Receiver<(String, crate::history::Blame)>>,
@@ -1608,6 +1699,8 @@ impl App {
     /// Files whose text did not change keep their colors. Returns false when nothing is shown
     /// differently.
     fn reload(&mut self, diffs: Vec<FileDiff>) -> bool {
+        // Files and lines may have moved.
+        self.clicked = None;
         if diffs.is_empty() {
             self.notice = Some("no changes now".into());
             return false;
@@ -3379,6 +3472,26 @@ impl App {
             }
             return None;
         }
+        if self.definition.is_some() {
+            match event {
+                Event::Key(key) if key.kind != KeyEventKind::Release => self.apply_definition_key(key),
+                // The wheel scrolls the box; other mouse events stay out of the diff behind it.
+                Event::Mouse(mouse) => {
+                    let code = match mouse.kind {
+                        MouseEventKind::ScrollDown => Some(KeyCode::Down),
+                        MouseEventKind::ScrollUp => Some(KeyCode::Up),
+                        _ => None,
+                    };
+                    if let Some(code) = code {
+                        for _ in 0..3 {
+                            self.apply_definition_key(&KeyEvent::new(code, KeyModifiers::NONE));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
         if let Some(selected) = self.picker {
             if let Event::Key(key) = event {
                 self.apply_picker(key, selected);
@@ -3504,6 +3617,10 @@ impl App {
                     }
                     KeyCode::Char('e') => {
                         self.request_edit();
+                        position
+                    }
+                    KeyCode::Char('i') => {
+                        self.show_definition();
                         position
                     }
                     KeyCode::Char('a') => {
@@ -3873,6 +3990,17 @@ impl App {
                         return true;
                     }
                 }
+                // Remember the word clicked, for `i`; Ctrl-click or Alt-click looks it up at once.
+                if let Some(old_side) = side {
+                    let (row, column) = self.cell_at(old_side, x, y);
+                    self.clicked = self.line_of(old_side, row).map(|(is_old, file, line, _)| (is_old, file, line, column));
+                    if self.clicked.is_some() && mouse.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                        self.selection = None;
+                        self.dragging = false;
+                        self.show_definition();
+                        return true;
+                    }
+                }
                 self.gutter = false;
                 self.selection = side.map(|old_side| {
                     let cell = self.cell_at(old_side, x, y);
@@ -4179,6 +4307,108 @@ impl App {
     }
 
     /// Keys in the key list: type to filter, arrows scroll, Esc clears then closes.
+    /// The name to look up: the selected text when it is one name, else the word last
+    /// clicked. With its side and file.
+    fn definition_word(&self) -> Option<(bool, usize, String)> {
+        if let Some(selection) = self.selection {
+            let (start, end) = selection.bounds();
+            if start.0 == end.0 && start != end {
+                let (is_old, file, _, _) = self.line_of(selection.old_side, start.0)?;
+                let text = self.text_of(selection.old_side, start.0)?;
+                let (from, to) = self.selected_columns(selection.old_side, start.0)?;
+                let word = select::slice_columns(text, from, to).trim();
+                if crate::define::is_name(word) {
+                    return Some((is_old, file, word.to_owned()));
+                }
+            }
+        }
+        let (is_old, file, line, column) = self.clicked?;
+        let model = &self.files.get(file)?.diff.model;
+        let text = if is_old { model.old.get(line)? } else { model.new.get(line)? };
+        Some((is_old, file, crate::define::word_at(text, column)?))
+    }
+
+    /// Look up where the clicked or selected name is defined, and open the definition box.
+    fn show_definition(&mut self) {
+        let Some((is_old, file, name)) = self.definition_word() else {
+            self.notice = Some("click a name, then press i (or Ctrl-click or Alt-click it)".into());
+            return;
+        };
+        let revision = if is_old { self.old_revision.clone() } else { self.new_revision.clone() };
+        let diff = &self.files[file].diff;
+        let near = if is_old { diff.old_name.clone() } else { diff.new_name.clone() };
+        let names: HashSet<&str> = self.files.iter().flat_map(|f| [f.diff.old_name.as_str(), f.diff.new_name.as_str()]).collect();
+        match crate::define::find(&self.top, revision.as_deref(), &name, &near, &|path| names.contains(path)) {
+            Err(error) => self.notice = Some(format!("cannot look up {name}: {error}")),
+            Ok(results) if results.is_empty() => self.notice = Some(format!("no definition of {name} found")),
+            Ok(results) => {
+                let source = match &revision {
+                    Some(r) if r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()) => r[..10].to_owned(),
+                    Some(r) => r.clone(),
+                    None => "working tree".to_owned(),
+                };
+                let mut view = DefinitionView { name, source, old_side: is_old, results, current: 0, scroll: 0, tokens: Vec::new() };
+                view.color(&self.highlighter);
+                self.definition = Some(view);
+            }
+        }
+    }
+
+    fn apply_definition_key(&mut self, key: &KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let screen = self.screen;
+        let Some(view) = &mut self.definition else { return };
+        let lines = view.results[view.current].lines.len();
+        let rows = (definition_box(screen, lines).height as usize).saturating_sub(2).max(1);
+        let last = lines.saturating_sub(rows);
+        let count = view.results.len();
+        let step = |view: &mut DefinitionView, forward: bool| {
+            view.current = if forward { (view.current + 1) % count } else { (view.current + count - 1) % count };
+            view.scroll = 0;
+            view.color(&self.highlighter);
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'i') => self.definition = None,
+            KeyCode::Char('c') if ctrl => self.definition = None,
+            KeyCode::Char('n') | KeyCode::Right | KeyCode::Tab => step(view, true),
+            KeyCode::Char('N') | KeyCode::Left | KeyCode::BackTab => step(view, false),
+            KeyCode::Down | KeyCode::Char('j') => view.scroll = (view.scroll + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => view.scroll = (view.scroll + rows).min(last),
+            KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(rows),
+            KeyCode::Char('g') => view.scroll = 0,
+            KeyCode::Char('G') => view.scroll = last,
+            KeyCode::Enter => self.go_to_definition(true),
+            KeyCode::Char('e') => self.go_to_definition(false),
+            _ => {}
+        }
+    }
+
+    /// Close the definition box and go to the definition: in the diff when its file is there
+    /// (`in_diff`), else in the editor.
+    fn go_to_definition(&mut self, in_diff: bool) {
+        let Some(view) = self.definition.take() else { return };
+        let definition = &view.results[view.current];
+        // In the diff when the lines are there: the diff can be older than the files on disk.
+        let file = self.files.iter().position(|f| {
+            let (name, lines) = if view.old_side { (&f.diff.old_name, f.diff.model.old.len()) } else { (&f.diff.new_name, f.diff.model.new.len()) };
+            *name == definition.path && definition.first + definition.lines.len() - 1 <= lines
+        });
+        if let (true, Some(file)) = (in_diff, file) {
+            let last = definition.first + definition.lines.len() - 1;
+            if let Err(error) = self.select_lines(file, view.old_side, definition.line, last) {
+                self.notice = Some(error);
+            }
+            return;
+        }
+        let path = self.top.join(&definition.path);
+        if path.is_file() {
+            self.pending_edit = Some((path, definition.line - 1));
+        } else {
+            self.notice = Some(format!("{} is not in the working tree", definition.path));
+        }
+    }
+
     fn apply_help_key(&mut self, key: &KeyEvent, first: usize) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let page = self.help_height.saturating_sub(1).max(1);
@@ -4429,6 +4659,11 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
         reviewed: crate::reviewed::load(&crate::reviewed::reviewed_file(&settings.notes_file)),
         reviewed_file: crate::reviewed::reviewed_file(&settings.notes_file),
         old_revision: settings.old_revision.clone(),
+        new_revision: settings.new_revision.clone(),
+        highlighter: Arc::clone(&settings.highlighter),
+        clicked: None,
+        definition: None,
+        screen: Rect::default(),
         recent_days: settings.recent_days,
         blames: None,
         history_list: None,
@@ -4496,6 +4731,7 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
         app.note_width = note_width;
         app.editor_columns = note_editor_columns(area);
         app.help_height = (area.height as usize).saturating_sub(6).max(1);
+        app.screen = area;
         let max = app.stream.scroll.max_position(body_rows);
         app.position = app.position.min(max);
         let (left_top, right_top) = app.stream.scroll.tops(app.position);
@@ -4536,6 +4772,9 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
             if let Some(draft) = &app.note_draft {
                 draw_note_editor(buf, area, &app, draft);
             }
+            if let Some(view) = &app.definition {
+                draw_definition(buf, area, &app, view);
+            }
             if let Some(first) = app.help {
                 draw_help(buf, area, &app, first);
             }
@@ -4543,7 +4782,7 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
 
         if graphics == Graphics::Kitty {
             // The lists cover the ribbon column, so the image comes down while one is open.
-            let wanted = (app.picker.is_none() && app.note_list.is_none() && app.note_draft.is_none() && app.repeat_list.is_none() && app.history_list.is_none() && app.help.is_none()).then_some((app.whole_file, app.generation, view));
+            let wanted = (app.picker.is_none() && app.note_list.is_none() && app.note_draft.is_none() && app.repeat_list.is_none() && app.history_list.is_none() && app.help.is_none() && app.definition.is_none()).then_some((app.whole_file, app.generation, view));
             if wanted != last_image {
                 let backend = term.backend_mut();
                 match wanted {

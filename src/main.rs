@@ -11,6 +11,7 @@
 mod config;
 mod context;
 mod coverage;
+mod define;
 mod git;
 mod history;
 mod github;
@@ -124,6 +125,8 @@ KEYS:
     < / >               old side / new side alone (again: both)
     /                   search (then n/N)        drag, y  select and copy
     e                   open in $EDITOR at the selected or first changed line
+    i, Ctrl/Alt-click   where the clicked (or selected) name is defined (n/N other places,
+                        Enter go there, e edit)
     y (no selection)    copy: p path, a absolute path, f file name, l path:line, c change
     Y                   copy the change as a patch (one side alone: its lines)
     a                   add a note for Claude on the selected or first changed line, in a box:
@@ -798,6 +801,30 @@ fn old_revision(options: &Options) -> Option<String> {
     Some("HEAD".to_owned())
 }
 
+/// The commit the new side comes from, to look up definitions in it. None for the working
+/// tree (or the index).
+fn new_revision(options: &Options) -> Option<String> {
+    if !matches!(source(options), Source::Git) {
+        return None;
+    }
+    let is_commit = |name: &str| {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let mut revisions = Vec::new();
+    for arg in options.positional.iter().take_while(|a| *a != "--").filter(|a| !a.starts_with('-')) {
+        if let Some((_, head)) = arg.split_once("...").or_else(|| arg.split_once("..")) {
+            return Some(if head.is_empty() { "HEAD".to_owned() } else { head.to_owned() });
+        }
+        if is_commit(arg) {
+            revisions.push(arg.clone());
+        }
+    }
+    revisions.get(1).cloned()
+}
+
 /// A path from the command line as the diff names it: relative to the top of the repository.
 fn repo_path(arg: &str, top: &Path) -> String {
     let given = Path::new(arg);
@@ -1113,6 +1140,7 @@ fn run() -> anyhow::Result<ExitCode> {
         pull_request: options.pull_request.clone(),
         moved: options.moved,
         old_revision: old_revision(&options),
+        new_revision: new_revision(&options),
         compared: compared.or_else(|| compared_label(&options)),
         recent_days: options.recent_days,
         coverage: coverage::find(options.coverage.as_deref(), &top),
