@@ -65,6 +65,38 @@ impl TextArea {
         self.cursor = start;
     }
 
+    /// Delete the word after the cursor (Alt-D).
+    pub fn delete_word_forward(&mut self) {
+        let end = self.word_end();
+        self.chars.drain(self.cursor..end);
+    }
+
+    /// To the start of the word before the cursor (Alt-Left).
+    pub fn word_left(&mut self) {
+        while self.cursor > 0 && !self.chars[self.cursor - 1].is_alphanumeric() {
+            self.cursor -= 1;
+        }
+        while self.cursor > 0 && self.chars[self.cursor - 1].is_alphanumeric() {
+            self.cursor -= 1;
+        }
+    }
+
+    /// To the end of the word after the cursor (Alt-Right).
+    pub fn word_right(&mut self) {
+        self.cursor = self.word_end();
+    }
+
+    fn word_end(&self) -> usize {
+        let mut end = self.cursor;
+        while end < self.chars.len() && !self.chars[end].is_alphanumeric() {
+            end += 1;
+        }
+        while end < self.chars.len() && self.chars[end].is_alphanumeric() {
+            end += 1;
+        }
+        end
+    }
+
     pub fn left(&mut self) {
         self.cursor = self.cursor.saturating_sub(1);
     }
@@ -163,6 +195,23 @@ mod tests {
         let mut area = TextArea::default();
         area.insert_str(text);
         area
+    }
+
+    #[test]
+    fn moves_and_deletes_by_words() {
+        let mut text = typed("word1 word2  bb");
+        text.word_left();
+        assert_eq!(text.cursor, 13);
+        text.word_left();
+        assert_eq!(text.cursor, 6);
+        text.word_right();
+        assert_eq!(text.cursor, 11);
+        text.word_left();
+        text.delete_word_forward();
+        assert_eq!(text.text(), "word1   bb");
+        text.word_left();
+        text.word_left();
+        assert_eq!(text.cursor, 0);
     }
 
     #[test]

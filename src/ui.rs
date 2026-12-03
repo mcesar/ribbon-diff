@@ -3189,6 +3189,12 @@ impl App {
             KeyCode::Char('w') if ctrl => return text.delete_word(),
             KeyCode::Backspace => return text.backspace(),
             KeyCode::Delete => return text.delete(),
+            // Alt-Left and Alt-Right: terminals send them as Alt-B and Alt-F (Esc b, Esc f).
+            KeyCode::Left if ctrl || alt => return text.word_left(),
+            KeyCode::Right if ctrl || alt => return text.word_right(),
+            KeyCode::Char('b') if alt => return text.word_left(),
+            KeyCode::Char('f') if alt => return text.word_right(),
+            KeyCode::Char('d') if alt => return text.delete_word_forward(),
             KeyCode::Left => return text.left(),
             KeyCode::Right => return text.right(),
             KeyCode::Up => return text.vertical(columns, false),
@@ -3198,7 +3204,8 @@ impl App {
             KeyCode::End => return text.end(columns),
             KeyCode::Char('e') if ctrl => return text.end(columns),
             KeyCode::Tab => return text.insert_str("\t"),
-            KeyCode::Char(c) if !ctrl => return text.insert(c),
+            // Other Alt letters are not text (Option-letter for accents arrives without Alt).
+            KeyCode::Char(c) if !ctrl && !alt => return text.insert(c),
             _ => return,
         }
         self.close_draft();
