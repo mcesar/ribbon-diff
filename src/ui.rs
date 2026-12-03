@@ -5,7 +5,7 @@ use crate::highlight::{Highlighter, Paint, Rgb, Tokens};
 use crate::termcolors::{self, TermColors};
 use crate::model::{Block, BlockKind, Display, Item, Keep, Model, ScrollMap};
 use crate::notes::{self, Note};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use crate::search::{self, Match, Search};
 use crate::select::{self, Selection};
@@ -1220,11 +1220,28 @@ impl DefinitionView {
     }
 }
 
+/// Rows above the code in the definition box: the title, and where the lines stand.
+const DEFINITION_HEADER: u16 = 2;
+
+/// How the definition's lines stand in the diff on screen: in a file of the diff, and which
+/// of them (0-based, into `lines`) the diff changes. None when its file is not in the diff.
+fn definition_in_diff(app: &App, old_side: bool, definition: &crate::define::Definition) -> Option<Vec<usize>> {
+    let file = app.files.iter().find(|f| if old_side { f.diff.old_name == definition.path } else { f.diff.new_name == definition.path })?;
+    let start = definition.first - 1;
+    let changed = (0..definition.lines.len())
+        .filter(|&i| {
+            let line = start + i;
+            file.diff.model.blocks.iter().any(|b| if old_side { (b.a0..b.a1).contains(&line) } else { (b.b0..b.b1).contains(&line) })
+        })
+        .collect();
+    Some(changed)
+}
+
 /// Where the definition box goes: centered, as tall as its lines (plus a title and a key
 /// row), up to the screen less a margin.
 fn definition_box(area: Rect, lines: usize) -> Rect {
     let width = area.width.saturating_sub(8).min(120).max(20);
-    let height = (lines as u16 + 2).min(area.height.saturating_sub(4)).max(3);
+    let height = (lines as u16 + DEFINITION_HEADER + 1).min(area.height.saturating_sub(4)).max(DEFINITION_HEADER + 2);
     Rect::new(area.x + area.width.saturating_sub(width) / 2, area.y + area.height.saturating_sub(height) / 2, width, height)
 }
 
@@ -1247,19 +1264,49 @@ fn draw_definition(buf: &mut Buffer, area: Rect, app: &App, view: &DefinitionVie
     ]);
     buf.set_line(rect.x, rect.y, &title, rect.width);
 
-    let rows = rect.height.saturating_sub(2) as usize;
+    let in_diff = definition_in_diff(app, view.old_side, definition);
+    let mut info = Vec::new();
+    match &in_diff {
+        Some(changed) if !changed.is_empty() => info.push(Span::styled(" changed in this diff", bold.fg(theme.change_color(view.old_side)))),
+        Some(_) => info.push(Span::styled(" in this diff, not changed", frame)),
+        None => {}
+    }
+    let key = (view.revision.clone(), definition.path.clone(), definition.line);
+    let last = match app.definition_ages.get(&key) {
+        None => format!("{} last change…", spinner()),
+        Some(None) => "no history".to_owned(),
+        Some(Some(commit)) if !commit.is_committed() => "not committed yet".to_owned(),
+        Some(Some(commit)) => format!(
+            "last changed {} by {} in {}: {}",
+            crate::history::age(commit.time, crate::history::now()),
+            commit.author,
+            commit.short_id(),
+            commit.summary
+        ),
+    };
+    info.push(Span::styled(format!("{}{last}", if info.is_empty() { " " } else { " · " }), frame.fg(theme.muted())));
+    buf.set_line(rect.x, rect.y + 1, &Line::from(info), rect.width);
+
+    let rows = rect.height.saturating_sub(DEFINITION_HEADER + 1) as usize;
     let last_number = definition.first + definition.lines.len() - 1;
     let number_width = last_number.to_string().len();
     for row in 0..rows {
         let index = view.scroll + row;
-        let (Some(tokens), y) = (view.tokens.get(index), rect.y + 1 + row as u16) else { break };
+        let (Some(tokens), y) = (view.tokens.get(index), rect.y + DEFINITION_HEADER + row as u16) else { break };
         let number = definition.first + index;
-        let number_style = if number == definition.line { bold.fg(theme.change_color(false)) } else { frame.fg(theme.muted()) };
+        let changed = in_diff.as_ref().is_some_and(|c| c.contains(&index));
+        let number_style = if changed {
+            bold.fg(theme.change_color(view.old_side))
+        } else if number == definition.line {
+            bold
+        } else {
+            frame.fg(theme.muted())
+        };
         let mut spans = vec![Span::styled(format!(" {number:>number_width$}  "), number_style)];
         spans.extend(styled_tokens(tokens, &[], frame, None, theme));
         buf.set_line(rect.x, y, &Line::from(spans), rect.width);
     }
-    let in_diff = app.files.iter().any(|f| if view.old_side { f.diff.old_name == definition.path } else { f.diff.new_name == definition.path });
+    let in_diff = in_diff.is_some();
     let mut keys = Vec::new();
     if view.results.len() > 1 {
         keys.push("n/N other definitions");
@@ -1557,6 +1604,10 @@ struct App {
     definition: Option<DefinitionView>,
     /// The boxes a click in the definition box went on from, for Backspace.
     definition_back: Vec<DefinitionView>,
+    /// The newest commit of each definition's lines, by (revision, path, line); None inside
+    /// when there is no history. Filled from the background.
+    definition_ages: HashMap<(Option<String>, String, usize), Option<crate::history::Commit>>,
+    ages: Option<mpsc::Receiver<((Option<String>, String, usize), Option<crate::history::Commit>)>>,
     /// The screen, from the last frame, to size the definition box.
     screen: Rect,
     recent_days: u64,
@@ -4408,7 +4459,11 @@ impl App {
 
     /// True when something on screen moves: a job runs, or Claude answers a question.
     fn spinning(&self) -> bool {
-        self.job.is_some() || self.notes.iter().any(|n| n.is_question() && n.is_open() && self.answered(n))
+        let age_pending = self.definition.as_ref().is_some_and(|v| {
+            let d = &v.results[v.current];
+            !self.definition_ages.contains_key(&(v.revision.clone(), d.path.clone(), d.line))
+        });
+        self.job.is_some() || age_pending || self.notes.iter().any(|n| n.is_question() && n.is_open() && self.answered(n))
     }
 
     /// True when a Claude session listens, or took this question and works on the answer.
@@ -4446,6 +4501,7 @@ impl App {
                     };
                     let mut view = DefinitionView { name, source, revision, old_side, results, current: 0, scroll: 0, tokens: Vec::new() };
                     view.color(&app.highlighter);
+                    app.find_ages(&view);
                     match (nested, app.definition.take()) {
                         (true, Some(from)) => app.definition_back.push(from),
                         _ => app.definition_back.clear(),
@@ -4456,16 +4512,40 @@ impl App {
         });
     }
 
+    /// Read in the background when each result's lines last changed.
+    fn find_ages(&mut self, view: &DefinitionView) {
+        let wanted: Vec<_> = view
+            .results
+            .iter()
+            .map(|d| (view.revision.clone(), d.path.clone(), d.line, d.first, d.first + d.lines.len() - 1))
+            .filter(|(r, p, l, ..)| !self.definition_ages.contains_key(&(r.clone(), p.clone(), *l)))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let top = self.top.clone();
+        let (sender, ages) = mpsc::channel();
+        thread::spawn(move || {
+            for (revision, path, line, first, last) in wanted {
+                let commit = crate::history::last_change(&top, &path, revision.as_deref(), first, last);
+                if sender.send(((revision, path, line), commit)).is_err() {
+                    return;
+                }
+            }
+        });
+        self.ages = Some(ages);
+    }
+
     /// A click in the definition box: look up the name under it.
     fn click_in_definition(&mut self, x: u16, y: u16) {
         let Some(view) = &self.definition else { return };
         let definition = &view.results[view.current];
         let rect = definition_box(self.screen, definition.lines.len());
-        let rows = rect.height.saturating_sub(2);
-        if x < rect.x || x >= rect.x + rect.width || y <= rect.y || y > rect.y + rows {
+        let rows = rect.height.saturating_sub(DEFINITION_HEADER + 1);
+        if x < rect.x || x >= rect.x + rect.width || y < rect.y + DEFINITION_HEADER || y >= rect.y + DEFINITION_HEADER + rows {
             return;
         }
-        let index = view.scroll + (y - rect.y - 1) as usize;
+        let index = view.scroll + (y - rect.y - DEFINITION_HEADER) as usize;
         // The row starts with " 123  ", as draw_definition writes it.
         let number_width = (definition.first + definition.lines.len() - 1).to_string().len();
         let Some(column) = ((x - rect.x) as usize).checked_sub(number_width + 3) else { return };
@@ -4484,7 +4564,7 @@ impl App {
         let screen = self.screen;
         let Some(view) = &mut self.definition else { return };
         let lines = view.results[view.current].lines.len();
-        let rows = (definition_box(screen, lines).height as usize).saturating_sub(2).max(1);
+        let rows = (definition_box(screen, lines).height.saturating_sub(DEFINITION_HEADER + 1) as usize).max(1);
         let last = lines.saturating_sub(rows);
         let count = view.results.len();
         let step = |view: &mut DefinitionView, forward: bool| {
@@ -4497,11 +4577,15 @@ impl App {
             KeyCode::Char('c') if ctrl => self.close_definition(),
             KeyCode::Backspace | KeyCode::Char('b') => {
                 if let Some(back) = self.definition_back.pop() {
+                    // Its ages may have been cut short by the lookup that left it.
+                    self.find_ages(&back);
                     self.definition = Some(back);
                 }
             }
             KeyCode::Char('o') if ctrl => {
                 if let Some(back) = self.definition_back.pop() {
+                    // Its ages may have been cut short by the lookup that left it.
+                    self.find_ages(&back);
                     self.definition = Some(back);
                 }
             }
@@ -4800,6 +4884,8 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
         clicked: None,
         definition: None,
         definition_back: Vec::new(),
+        definition_ages: HashMap::new(),
+        ages: None,
         screen: Rect::default(),
         recent_days: settings.recent_days,
         blames: None,
@@ -4971,6 +5057,9 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
                     // The thread died (a panic) without an answer.
                     Err(_) => app.notice = Some(format!("failed while {label}")),
                 }
+                break;
+            } else if let Some((key, commit)) = app.ages.as_ref().and_then(|a| a.try_recv().ok()) {
+                app.definition_ages.insert(key, commit);
                 break;
             } else if app.spinning() && spun.elapsed() >= Duration::from_millis(100) {
                 spun = std::time::Instant::now();

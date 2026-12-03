@@ -93,6 +93,21 @@ pub fn blame(path: &str, text: &str, revision: &str, ranges: &[Range<usize>]) ->
     out.status.success().then(|| parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// The newest commit among lines `first..=last` (1-based) of a file in `revision`, or in the
+/// working tree when None. Lines not committed yet give a commit whose id is all zeros.
+pub fn last_change(top: &std::path::Path, path: &str, revision: Option<&str>, first: usize, last: usize) -> Option<Commit> {
+    let mut command = Command::new("git");
+    command.current_dir(top).args(["blame", "--porcelain", "-L"]).arg(format!("{first},{last}"));
+    command.args(revision).arg("--").arg(path);
+    let out = command.stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let blame = parse_porcelain(&String::from_utf8_lossy(&out.stdout));
+    // Lines not committed yet are the newest of all.
+    blame.commits.into_values().max_by_key(|c| if c.is_committed() { c.time } else { u64::MAX })
+}
+
 /// "9 days ago", "3 months ago".
 pub fn age(time: u64, now: u64) -> String {
     let days = now.saturating_sub(time) / 86_400;
