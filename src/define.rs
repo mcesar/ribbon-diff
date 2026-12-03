@@ -106,7 +106,80 @@ fn rank(text: &str, name: &str) -> Option<u8> {
     if best.is_none() && trimmed.starts_with("func") && trimmed.contains(&format!(") {name}(")) {
         best = Some(1);
     }
+    // `static name(` in a class is a method, not a C static value.
+    if is_method(trimmed, name) {
+        best = Some(best.map_or(1, |b| b.min(1)));
+    }
     best
+}
+
+/// Words that can come before a method's name in a class or an interface.
+const MODIFIERS: &[&str] = &["public", "private", "protected", "static", "async", "readonly", "override", "abstract", "get", "set", "declare"];
+
+/// A method has no word such as `function` in front: `name(a: T): R;` in an interface,
+/// `async name(a: T) {` in a class, or `name = async (a) => {` as a field. A call at the
+/// start of a line, `name(a);`, is not one.
+fn is_method(trimmed: &str, name: &str) -> bool {
+    let mut rest = trimmed;
+    let mut modified = false;
+    loop {
+        rest = rest.trim_start_matches('*').trim_start();
+        let end = rest.find(|c: char| !is_name_char(c)).unwrap_or(rest.len());
+        let word = &rest[..end];
+        if word != name && MODIFIERS.contains(&word) && rest[end..].starts_with(' ') {
+            rest = &rest[end..];
+            modified = true;
+        } else {
+            break;
+        }
+    }
+    let Some(after) = rest.strip_prefix(name) else { return false };
+    if after.starts_with(is_name_char) {
+        return false;
+    }
+    let mut after = after.trim_start_matches(['?', '!']);
+    // A field that holds a function: `name = async (a) => {`, `name: Fn = (a) => {`.
+    if let Some((declared, value)) = after.split_once(" = ") {
+        let declared = declared.trim();
+        let value = value.trim_start();
+        if (declared.is_empty() || declared.starts_with(':')) && !declared.contains('(') {
+            return value.contains("=>") || value.starts_with("function") || value.starts_with("async ");
+        }
+    }
+    // Type parameters: `name<T>(`.
+    if after.starts_with('<') {
+        let mut depth = 0;
+        let Some(close) = after.char_indices().find(|&(_, c)| {
+            depth += match c {
+                '<' => 1,
+                '>' => -1,
+                _ => 0,
+            };
+            depth == 0
+        }) else {
+            return false;
+        };
+        after = &after[close.0 + 1..];
+    }
+    let Some(inside) = after.strip_prefix('(') else { return false };
+    let mut depth = 1;
+    let close = inside.char_indices().find(|&(_, c)| {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        depth == 0
+    });
+    match close {
+        // After the parameters: a return type or a body, not `;`, `.` or `,` as after a call.
+        Some((at, _)) => {
+            let tail = inside[at + 1..].trim_start();
+            tail.starts_with(':') || tail.starts_with('{')
+        }
+        // The parameters go on below: a method when a modifier or a typed parameter says so.
+        None => modified || (inside.contains(':') && !inside.contains('{')),
+    }
 }
 
 /// Matches of `git grep -n` as (path, 1-based line, text). With a revision, each line
@@ -284,6 +357,28 @@ mod tests {
         assert_eq!(rank("—type PriceRow = 1", "PriceRow"), Some(0));
         assert_eq!(rank("export { type PriceRow } from './row';", "PriceRow"), None);
         assert_eq!(rank("type PriceRow struct {", "PriceRow"), Some(0));
+    }
+
+    #[test]
+    fn finds_methods() {
+        let name = "getLines";
+        for line in [
+            "  getLines(billId: string, qr: QueryRunner): Promise<Line[]>;",
+            "    async getLines(billId: string, qr: QueryRunner): Promise<Line[]> {",
+            "  private static getLines<T>(rows: T[]): T[] {",
+            "  getLines() {",
+            "  getLines?(id: string): void;",
+            "  async getLines(",
+            "  getLines(billId: string,",
+            "  getLines = async (id) => {",
+            "  readonly getLines: Fn = (id: string) => [];",
+            "  *getLines() {",
+        ] {
+            assert_eq!(rank(line, name), Some(1), "{line}");
+        }
+        for line in ["  getLines(bill.id, qr);", "getLines(a).then(x)", "  getLines: jest.fn(),", "  getLines = 5;", "  getLines(", "  getLines({ a: 1,", "  getLinesMore(a: T) {"] {
+            assert_eq!(rank(line, name), None, "{line}");
+        }
     }
 
     #[test]
