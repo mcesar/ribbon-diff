@@ -92,6 +92,27 @@ pub fn claude_waiting(notes_file: &Path) -> bool {
         .is_some_and(|age| age < std::time::Duration::from_secs(3))
 }
 
+/// Written by `ribbon wait` when it hands questions to Claude: their ids, one per line.
+/// `ribbon wait` exits then, so the heartbeat stops while Claude writes the answers.
+pub fn answering_file(notes_file: &Path) -> PathBuf {
+    notes_file.with_file_name("answering")
+}
+
+/// The ids of the questions a Claude session took in the last 10 minutes, and has not
+/// necessarily answered yet.
+pub fn answering(notes_file: &Path) -> std::collections::HashSet<String> {
+    let path = answering_file(notes_file);
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < std::time::Duration::from_secs(600));
+    if !fresh {
+        return Default::default();
+    }
+    std::fs::read_to_string(path).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
 fn text(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned)
 }

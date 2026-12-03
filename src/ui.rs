@@ -986,7 +986,7 @@ fn draw_note_row(buf: &mut Buffer, area: Rect, code_x: u16, app: &App, index: us
     let mut spans = vec![Span::styled(bar, panel.fg(accent)), Span::styled(text.clone(), style)];
     // An open question: say whether a Claude session is there to answer it.
     if matches!(kind, notes::Part::Title) && note.is_question() && note.is_open() && index < app.label_start {
-        spans.push(if app.claude_waiting {
+        spans.push(if app.answered(note) {
             Span::styled(format!(" · {} Claude is answering", spinner()), panel.fg(Color::Green))
         } else {
             Span::styled(" · no Claude session is listening (ribbon wait)", panel.fg(theme.muted()))
@@ -1581,6 +1581,8 @@ struct App {
     updated: std::time::Instant,
     /// A `ribbon wait` is running: Claude answers questions as they come.
     claude_waiting: bool,
+    /// The ids of the questions a Claude session took (`ribbon wait` handed them over).
+    answering: HashSet<String>,
     /// The key list (`K`, `F1`): its first row on screen, and what was typed to filter it.
     help: Option<usize>,
     help_filter: String,
@@ -4387,7 +4389,12 @@ impl App {
 
     /// True when something on screen moves: a job runs, or Claude answers a question.
     fn spinning(&self) -> bool {
-        self.job.is_some() || (self.claude_waiting && self.notes.iter().any(|n| n.is_question() && n.is_open()))
+        self.job.is_some() || self.notes.iter().any(|n| n.is_question() && n.is_open() && self.answered(n))
+    }
+
+    /// True when a Claude session listens, or took this question and works on the answer.
+    fn answered(&self, note: &Note) -> bool {
+        self.claude_waiting || note.id.as_ref().is_some_and(|id| self.answering.contains(id))
     }
 
     /// Look up where the clicked or selected name is defined, and open the definition box.
@@ -4750,6 +4757,7 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
         watching: settings.reloads.is_some(),
         updated: std::time::Instant::now(),
         claude_waiting: crate::notes::claude_waiting(&settings.notes_file),
+        answering: crate::notes::answering(&settings.notes_file),
         help: None,
         help_filter: String::new(),
         help_height: 1,
@@ -4878,6 +4886,11 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
                 }
                 // The status line shows whether Claude waits, and how old the changes are.
                 let waiting = crate::notes::claude_waiting(&app.notes_file);
+                let answering = crate::notes::answering(&app.notes_file);
+                if answering != app.answering {
+                    app.answering = answering;
+                    break;
+                }
                 let age = app.watching.then(|| crate::status::ago(app.updated.elapsed().as_secs()));
                 if waiting != app.claude_waiting || age != status_age {
                     app.claude_waiting = waiting;

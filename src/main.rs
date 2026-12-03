@@ -885,6 +885,9 @@ fn wait(args: &[String]) -> anyhow::Result<ExitCode> {
                 let what = if note.is_question() { "question" } else { "note" };
                 println!("{what} {} on {}:{lines}{side}: {}", note.id.as_deref().unwrap_or("?"), note.path, note.summary);
             }
+            // A viewer shows these as being answered after this process (and its heartbeat) ends.
+            let ids: Vec<&str> = open.iter().filter(|n| n.is_question()).filter_map(|n| n.id.as_deref()).collect();
+            let _ = std::fs::write(notes::answering_file(&file), ids.join("\n"));
             println!("Answer in {}: set the reply and \"status\": \"done\", then run ribbon wait again.", file.display());
             return Ok(ExitCode::SUCCESS);
         }

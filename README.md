@@ -99,8 +99,8 @@ terminal is narrow, the least important pieces go first.
 
 Slow work runs in the background with a spinner on the status line: looking up a definition
 (`i`), and posting to a pull request (`P`, `Ctrl-P`). `Esc` stops waiting for it. An open
-question shows `⠋ Claude is answering` under its lines while a `ribbon wait` runs, or says
-that no Claude session is listening.
+question shows `⠋ Claude is answering` under its lines while a `ribbon wait` runs or after
+one took the question, or says that no Claude session is listening.
 
 | Key | Action |
 | --- | --- |
