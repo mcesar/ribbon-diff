@@ -1200,6 +1200,9 @@ struct DefinitionView {
     name: String,
     /// What was searched: "working tree" or a commit.
     source: String,
+    /// The commit searched; None for the working tree. A name clicked in the box is looked
+    /// up in the same one.
+    revision: Option<String>,
     /// The name was on the old side: Enter goes to the old side of a file in the diff.
     old_side: bool,
     results: Vec<crate::define::Definition>,
@@ -1265,6 +1268,10 @@ fn draw_definition(buf: &mut Buffer, area: Rect, app: &App, view: &DefinitionVie
         keys.push("j/k scroll");
     }
     keys.push(if in_diff { "Enter go there   e edit" } else { "Enter, e edit" });
+    keys.push("click a name: its definition");
+    if !app.definition_back.is_empty() {
+        keys.push("Backspace back");
+    }
     keys.push("Esc close");
     let footer = format!(" {}", keys.join("   "));
     buf.set_line(rect.x, rect.y + rect.height - 1, &Line::styled(footer, frame.fg(theme.muted())), rect.width);
@@ -1548,6 +1555,8 @@ struct App {
     clicked: Option<(bool, usize, usize, usize)>,
     /// The definition box, when open.
     definition: Option<DefinitionView>,
+    /// The boxes a click in the definition box went on from, for Backspace.
+    definition_back: Vec<DefinitionView>,
     /// The screen, from the last frame, to size the definition box.
     screen: Rect,
     recent_days: u64,
@@ -3528,6 +3537,9 @@ impl App {
                 Event::Key(key) if key.kind != KeyEventKind::Release => self.apply_definition_key(key),
                 // The wheel scrolls the box; other mouse events stay out of the diff behind it.
                 Event::Mouse(mouse) => {
+                    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                        self.click_in_definition(mouse.column, mouse.row);
+                    }
                     let code = match mouse.kind {
                         MouseEventKind::ScrollDown => Some(KeyCode::Down),
                         MouseEventKind::ScrollUp => Some(KeyCode::Up),
@@ -4413,6 +4425,12 @@ impl App {
         let revision = if is_old { self.old_revision.clone() } else { self.new_revision.clone() };
         let diff = &self.files[file].diff;
         let near = if is_old { diff.old_name.clone() } else { diff.new_name.clone() };
+        self.look_up(name, revision, near, is_old, false);
+    }
+
+    /// Find where `name` is defined in a background job, and open the definition box. `nested`:
+    /// the name was clicked in the box, so the box it was in is kept for Backspace.
+    fn look_up(&mut self, name: String, revision: Option<String>, near: String, old_side: bool, nested: bool) {
         let names: HashSet<String> = self.files.iter().flat_map(|f| [f.diff.old_name.clone(), f.diff.new_name.clone()]).collect();
         let top = self.top.clone();
         self.start_job(format!("looking up {name}"), move || {
@@ -4426,12 +4444,39 @@ impl App {
                         Some(r) => r.clone(),
                         None => "working tree".to_owned(),
                     };
-                    let mut view = DefinitionView { name, source, old_side: is_old, results, current: 0, scroll: 0, tokens: Vec::new() };
+                    let mut view = DefinitionView { name, source, revision, old_side, results, current: 0, scroll: 0, tokens: Vec::new() };
                     view.color(&app.highlighter);
+                    match (nested, app.definition.take()) {
+                        (true, Some(from)) => app.definition_back.push(from),
+                        _ => app.definition_back.clear(),
+                    }
                     app.definition = Some(view);
                 }
             })
         });
+    }
+
+    /// A click in the definition box: look up the name under it.
+    fn click_in_definition(&mut self, x: u16, y: u16) {
+        let Some(view) = &self.definition else { return };
+        let definition = &view.results[view.current];
+        let rect = definition_box(self.screen, definition.lines.len());
+        let rows = rect.height.saturating_sub(2);
+        if x < rect.x || x >= rect.x + rect.width || y <= rect.y || y > rect.y + rows {
+            return;
+        }
+        let index = view.scroll + (y - rect.y - 1) as usize;
+        // The row starts with " 123  ", as draw_definition writes it.
+        let number_width = (definition.first + definition.lines.len() - 1).to_string().len();
+        let Some(column) = ((x - rect.x) as usize).checked_sub(number_width + 3) else { return };
+        let Some(name) = definition.lines.get(index).and_then(|line| crate::define::word_at(line, column)) else { return };
+        let (revision, near, old_side) = (view.revision.clone(), definition.path.clone(), view.old_side);
+        self.look_up(name, revision, near, old_side, true);
+    }
+
+    fn close_definition(&mut self) {
+        self.definition = None;
+        self.definition_back.clear();
     }
 
     fn apply_definition_key(&mut self, key: &KeyEvent) {
@@ -4448,8 +4493,18 @@ impl App {
             view.color(&self.highlighter);
         };
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q' | 'i') => self.definition = None,
-            KeyCode::Char('c') if ctrl => self.definition = None,
+            KeyCode::Esc | KeyCode::Char('q' | 'i') => self.close_definition(),
+            KeyCode::Char('c') if ctrl => self.close_definition(),
+            KeyCode::Backspace | KeyCode::Char('b') => {
+                if let Some(back) = self.definition_back.pop() {
+                    self.definition = Some(back);
+                }
+            }
+            KeyCode::Char('o') if ctrl => {
+                if let Some(back) = self.definition_back.pop() {
+                    self.definition = Some(back);
+                }
+            }
             KeyCode::Char('n') | KeyCode::Right | KeyCode::Tab => step(view, true),
             KeyCode::Char('N') | KeyCode::Left | KeyCode::BackTab => step(view, false),
             KeyCode::Down | KeyCode::Char('j') => view.scroll = (view.scroll + 1).min(last),
@@ -4468,6 +4523,7 @@ impl App {
     /// (`in_diff`), else in the editor.
     fn go_to_definition(&mut self, in_diff: bool) {
         let Some(view) = self.definition.take() else { return };
+        self.definition_back.clear();
         let definition = &view.results[view.current];
         // In the diff when the lines are there: the diff can be older than the files on disk.
         let file = self.files.iter().position(|f| {
@@ -4743,6 +4799,7 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
         highlighter: Arc::clone(&settings.highlighter),
         clicked: None,
         definition: None,
+        definition_back: Vec::new(),
         screen: Rect::default(),
         recent_days: settings.recent_days,
         blames: None,
