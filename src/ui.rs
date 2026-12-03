@@ -33,6 +33,10 @@ const TAB: &str = "    ";
 const ROW_TINT: f32 = 0.10;
 /// How much of the text color lightens selected text.
 const SELECTION_TINT: f32 = 0.22;
+/// A clicked word's uses: a little of a warm yellow over the background, lighter than a
+/// search match, so change colors still show through.
+const CLICKED_COLOR: [u8; 3] = [229, 192, 123];
+const CLICKED_TINT: f32 = 0.28;
 const WORD_TINT: f32 = 0.42;
 
 const INSERT: Rgb = [98, 186, 108];
@@ -928,6 +932,24 @@ fn draw_side(buf: &mut Buffer, area: Rect, top: usize, app: &App, old_side: bool
                         });
                     }
                 }
+                if let Some((word, ..)) = &app.word {
+                    for bytes in crate::define::find_word(line, word) {
+                        let columns = (select::line_width(&line[..bytes.start]), select::line_width(&line[..bytes.end]));
+                        // A soft tint over what is under it, so the change colors still show.
+                        paint_columns(buf, code, y, skip, columns, |cell| match theme.selection {
+                            Some((_, base)) => {
+                                let under = match cell.bg {
+                                    Color::Rgb(r, g, b) => [r, g, b],
+                                    _ => base,
+                                };
+                                cell.set_bg(rgb(mix(CLICKED_COLOR, under, CLICKED_TINT)));
+                            }
+                            None => {
+                                cell.modifier.insert(Modifier::UNDERLINED | Modifier::BOLD);
+                            }
+                        });
+                    }
+                }
                 if let Some((from, to)) = app.selected_columns(pane_old_side, at) {
                     // Selected text is lightened (or reversed), up to the end of the line.
                     let columns = (from, to.min(select::line_width(line)));
@@ -1540,6 +1562,9 @@ struct App {
     /// A short message that replaces the key help until the next key.
     notice: Option<String>,
     search: Option<Search>,
+    /// The word a click highlights, whole, on both sides; and how often it is on each side
+    /// of the diff (old, new).
+    word: Option<(String, usize, usize)>,
     /// Body rows from the last frame.
     body_rows: usize,
     panes: Panes,
@@ -3710,6 +3735,10 @@ impl App {
                         self.step_match(false);
                         self.position
                     }
+                    KeyCode::Esc if self.word.is_some() => {
+                        self.word = None;
+                        position
+                    }
                     KeyCode::Esc if self.selection.is_some() => {
                         self.selection = None;
                         position
@@ -4155,8 +4184,12 @@ impl App {
                             self.open_fold(file, start);
                         }
                     }
-                    // A click without a drag only clears the old selection.
-                    Some(s) if s.anchor == s.head => self.selection = None,
+                    // A click without a drag clears the old selection, and highlights the word
+                    // clicked (again: no longer).
+                    Some(s) if s.anchor == s.head => {
+                        self.selection = None;
+                        self.highlight_clicked_word();
+                    }
                     Some(_) => self.copy_selection(),
                     None => {}
                 }
@@ -4164,6 +4197,26 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    /// Highlight every use of the clicked word; a click on the same word, or off any word,
+    /// clears it.
+    fn highlight_clicked_word(&mut self) {
+        let word = self.clicked.and_then(|(is_old, file, line, column)| {
+            let model = &self.files.get(file)?.diff.model;
+            let text = if is_old { model.old.get(line)? } else { model.new.get(line)? };
+            crate::define::word_at(text, column)
+        });
+        self.word = match word {
+            Some(word) if self.word.as_ref().is_some_and(|(w, ..)| *w == word) => None,
+            Some(word) => {
+                let count = |lines: &[String]| lines.iter().map(|l| crate::define::find_word(l, &word).len()).sum::<usize>();
+                let old = self.files.iter().map(|f| count(&f.diff.model.old)).sum();
+                let new = self.files.iter().map(|f| count(&f.diff.model.new)).sum();
+                Some((word, old, new))
+            }
+            None => None,
+        };
     }
 
     /// The selected source text, one line per selected source row, and the line count.
@@ -4289,6 +4342,11 @@ impl App {
         let selected = self.selected_lines();
         if selected > 0 {
             pieces.push(Piece::left(8, plain(format!("{selected} {} selected", if selected == 1 { "line" } else { "lines" }))));
+        }
+        if let Some((word, old, new)) = &self.word {
+            let uses = |n: usize| if n == 1 { "1 use".to_owned() } else { format!("{n} uses") };
+            let text = if self.unified || old == new || *old == 0 || *new == 0 { format!("{word}: {}", uses(*new.max(old))) } else { format!("{word}: {} old, {} new", uses(*old), uses(*new)) };
+            pieces.push(Piece::left(8, vec![Span::styled(text, style.fg(rgb(CLICKED_COLOR)))]));
         }
 
         // What needs you.
@@ -4855,6 +4913,7 @@ fn event_loop(diffs: Vec<FileDiff>, settings: Settings, graphics: Graphics, term
         gutter: false,
         notice: settings.notice.clone(),
         search: None,
+        word: None,
         body_rows: 0,
         panes: Panes::Both,
         generation: 0,

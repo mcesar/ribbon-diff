@@ -74,6 +74,17 @@ pub fn word_at(line: &str, column: usize) -> Option<String> {
     is_name(word).then(|| word.to_owned())
 }
 
+/// Byte ranges of `word` in `line` as a whole word: not inside a longer name.
+pub fn find_word(line: &str, word: &str) -> Vec<std::ops::Range<usize>> {
+    if word.is_empty() {
+        return Vec::new();
+    }
+    line.match_indices(word)
+        .filter(|&(at, _)| !line[..at].chars().next_back().is_some_and(is_name_char) && !line[at + word.len()..].chars().next().is_some_and(is_name_char))
+        .map(|(at, _)| at..at + word.len())
+        .collect()
+}
+
 /// How likely a line defines `name` (lower first), or None when it does not: the search
 /// also matches imports, comments, and prose.
 fn rank(text: &str, name: &str) -> Option<u8> {
@@ -357,6 +368,13 @@ mod tests {
         assert_eq!(rank("—type PriceRow = 1", "PriceRow"), Some(0));
         assert_eq!(rank("export { type PriceRow } from './row';", "PriceRow"), None);
         assert_eq!(rank("type PriceRow struct {", "PriceRow"), Some(0));
+    }
+
+    #[test]
+    fn finds_whole_words() {
+        assert_eq!(find_word("rate = priceRate + rate_x + rate;", "rate"), vec![0..4, 28..32]);
+        assert_eq!(find_word("é rate", "rate"), vec![3..7]);
+        assert!(find_word("rates", "rate").is_empty());
     }
 
     #[test]
